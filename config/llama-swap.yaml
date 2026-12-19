@@ -1,0 +1,31 @@
+healthCheckTimeout: 120
+models:
+  "gemma-3-4b-abliterated":
+    cmd: >
+      /app/llama-server
+      --model /models/gemma-3-4b-it-abliterated-Q4_K_M.gguf
+      --port 8081
+      --ctx-size 4096
+      --threads 4
+      --jinja
+    proxy: "http://127.0.0.1:8081"
+
+  "qwen-3.5-4b":
+    cmd: >
+      /app/llama-server
+      --model /models/Qwen3.5-4B-Q4_K_M.gguf
+      --port 8082
+      --ctx-size 4096
+      --threads 4
+      --jinja
+    proxy: "http://127.0.0.1:8082"
+
+  "phi-4-mini":
+    cmd: >
+      /app/llama-server
+      --model /models/Phi-4-mini-instruct-Q4_K_M.gguf
+      --port 8083
+      --ctx-size 4096
+      --threads 4
+      --jinja
+    proxy: "http://127.0.0.1:8083"

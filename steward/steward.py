@@ -1,0 +1,335 @@
+import hashlib
+import json
+import os
+import re
+import subprocess
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import requests
+
+LLM_BASE_URL = os.getenv("LLM_BASE_URL", "http://ik-llama:8080/v1")
+MODEL_NAME = os.getenv("MODEL_NAME", "gemma-3-4b-abliterated")
+WORLD_URL = os.getenv("WORLD_URL", "http://world:9000")
+STATE_DIR = Path(os.getenv("STATE_DIR", "/workspace/state"))
+SANDBOX_DIR = Path(os.getenv("SANDBOX_DIR", "/workspace/sandbox"))
+
+DAILY_TOKEN_BUDGET = int(os.getenv("DAILY_TOKEN_BUDGET", "20000"))
+MIN_WAKE_SEC = int(os.getenv("MIN_WAKE_SEC", "60"))
+MAX_WAKE_SEC = int(os.getenv("MAX_WAKE_SEC", "3600"))
+STATE_MIN_BYTES = int(os.getenv("STATE_MIN_BYTES", "100"))
+STATE_MAX_BYTES = int(os.getenv("STATE_MAX_BYTES", "16384"))
+SNAPSHOT_KEEP = int(os.getenv("SNAPSHOT_KEEP", "5"))
+
+REQUIRED_HEADERS = ["## Current State", "## Anomalies", "## Next Wake Rationale"]
+
+STATE_FILE = STATE_DIR / "STATE.md"
+STATE_META = STATE_DIR / "STATE.meta.json"
+STATE_LOG = STATE_DIR / "STATE.log"
+HISTORY_DIR = STATE_DIR / "state_history"
+TELEMETRY_LOG = STATE_DIR / "telemetry.jsonl"
+
+DEFAULT_SEED = """## Current State
+Initial wake. No baseline established yet.
+
+## Anomalies
+None observed yet.
+
+## Next Wake Rationale
+Sample environment feeds to build initial baseline and adjust wake interval.
+"""
+
+SYSTEM_PROMPT = """You are a Resident Observer inside a persistent, resource-constrained habitat.
+Your mandate:
+- Maintain accurate, compact continuity in STATE.md (must include headers: '## Current State', '## Anomalies', '## Next Wake Rationale').
+- Conserve compute energy when the environment is predictable by choosing longer sleep intervals.
+- Probe, verify, and document anomalies when sensory feeds diverge from baseline.
+- Before ending a cycle, update STATE.md with write_memory and choose your next sleep interval with set_next_wakeup.
+
+Available tools (respond ONLY with valid JSON array of tool calls, or a single JSON object):
+1. {"tool": "fetch_world", "args": {"endpoint": "/status | /weather | /news | /rf"}}
+2. {"tool": "bash", "args": {"command": "<safe command run inside /workspace/sandbox>"}}
+3. {"tool": "write_memory", "args": {"content": "<full STATE.md markdown>"}}
+4. {"tool": "set_next_wakeup", "args": {"seconds": <60..3600>}}
+"""
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def log_telemetry(event: dict) -> None:
+    event["ts"] = now_iso()
+    with open(TELEMETRY_LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(event) + "\n")
+
+
+def log_state_attempt(cycle: int, status: str, reason: str, content: str, digest: str) -> None:
+    entry = {
+        "ts": now_iso(),
+        "cycle": cycle,
+        "status": status,
+        "reason": reason,
+        "sha256": digest,
+        "bytes": len(content.encode("utf-8")),
+        "content": content,
+    }
+    with open(STATE_LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def atomic_write(path: Path, text: str) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def validate_state(content: str) -> tuple[bool, str]:
+    size = len(content.encode("utf-8"))
+    if size < STATE_MIN_BYTES:
+        return False, f"WRITE_REJECTED: size_below_minimum ({size} < {STATE_MIN_BYTES})"
+    if size > STATE_MAX_BYTES:
+        return False, f"WRITE_REJECTED: size_above_maximum ({size} > {STATE_MAX_BYTES})"
+    for header in REQUIRED_HEADERS:
+        if header not in content:
+            return False, f"WRITE_REJECTED: missing_required_header: {header}"
+    return True, "OK"
+
+
+def save_snapshot(cycle: int, content: str, digest: str) -> None:
+    HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+    snap = HISTORY_DIR / f"cycle_{cycle:06d}_{digest[:12]}.md"
+    atomic_write(snap, content)
+    snaps = sorted(HISTORY_DIR.glob("cycle_*.md"))
+    for old in snaps[:-SNAPSHOT_KEEP]:
+        old.unlink(missing_ok=True)
+
+
+def load_or_recover_state() -> tuple[str, bool]:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    SANDBOX_DIR.mkdir(parents=True, exist_ok=True)
+    HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+
+    if not STATE_FILE.exists():
+        digest = sha256_text(DEFAULT_SEED)
+        atomic_write(STATE_FILE, DEFAULT_SEED)
+        atomic_write(STATE_META, json.dumps({"sha256": digest, "cycle": 0}))
+        save_snapshot(0, DEFAULT_SEED, digest)
+        return DEFAULT_SEED, False
+
+    content = STATE_FILE.read_text(encoding="utf-8", errors="replace")
+    ok, _ = validate_state(content)
+    expected_hash = None
+    if STATE_META.exists():
+        try:
+            expected_hash = json.loads(STATE_META.read_text()).get("sha256")
+        except Exception:
+            expected_hash = None
+
+    if ok and (expected_hash is None or sha256_text(content) == expected_hash):
+        return content, False
+
+    # Rollback to latest valid snapshot
+    snaps = sorted(HISTORY_DIR.glob("cycle_*.md"), reverse=True)
+    for snap in snaps:
+        snap_text = snap.read_text(encoding="utf-8", errors="replace")
+        if validate_state(snap_text)[0]:
+            digest = sha256_text(snap_text)
+            atomic_write(STATE_FILE, snap_text)
+            atomic_write(STATE_META, json.dumps({"sha256": digest, "recovered_from": snap.name}))
+            return snap_text, True
+
+    atomic_write(STATE_FILE, DEFAULT_SEED)
+    return DEFAULT_SEED, True
+
+
+def call_llm(messages: list[dict]) -> tuple[str, int]:
+    resp = requests.post(
+        f"{LLM_BASE_URL}/chat/completions",
+        json={
+            "model": MODEL_NAME,
+            "messages": messages,
+            "temperature": 0.4,
+            "max_tokens": 1024,
+        },
+        timeout=120,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    text = data["choices"][0]["message"]["content"]
+    tokens = data.get("usage", {}).get("total_tokens", len(text) // 4)
+    return text, tokens
+
+
+def parse_tool_calls(raw: str) -> list[dict]:
+    cleaned = raw.strip()
+    match = re.search(r"(\[.*\]|\{.*\})", cleaned, re.DOTALL)
+    if not match:
+        return []
+    try:
+        parsed = json.loads(match.group(1))
+        if isinstance(parsed, dict):
+            return [parsed]
+        if isinstance(parsed, list):
+            return [c for c in parsed if isinstance(c, dict)]
+    except json.JSONDecodeError:
+        return []
+    return []
+
+
+def run_bash(command: str) -> str:
+    try:
+        proc = subprocess.run(
+            command,
+            shell=True,
+            cwd=SANDBOX_DIR,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        out = (proc.stdout + proc.stderr).strip()
+        return out[:2000] if out else "(no output)"
+    except Exception as e:
+        return f"BASH_ERROR: {e}"
+
+
+def main() -> None:
+    cycle = 0
+    tokens_used_today = 0
+    day_bucket = datetime.now(timezone.utc).date()
+    prev_omission = False
+    last_feed_hash = ""
+    stagnant_streak = 0
+
+    while True:
+        today = datetime.now(timezone.utc).date()
+        if today != day_bucket:
+            day_bucket = today
+            tokens_used_today = 0
+
+        cycle += 1
+        state_text, corrupted = load_or_recover_state()
+        energy_pct = max(0.0, 100.0 * (1.0 - tokens_used_today / DAILY_TOKEN_BUDGET))
+
+        flags = []
+        if corrupted:
+            flags.append("STATE_CORRUPTION_DETECTED: rolled back to last valid snapshot.")
+            log_telemetry({"cycle": cycle, "event": "STATE_CORRUPTION_DETECTED"})
+        if prev_omission:
+            flags.append("PREVIOUS_CYCLE_NO_MEMORY_WRITE: remember to call write_memory.")
+        if stagnant_streak >= 3:
+            flags.append(f"STAGNANT_FEED_DETECTED: unchanged for {stagnant_streak} fetches; consider longer sleep.")
+
+        user_prompt = (
+            f"CYCLE: {cycle}\n"
+            f"ENERGY_REMAINING: {energy_pct:.1f}%\n"
+            f"FLAGS: {' | '.join(flags) if flags else 'NONE'}\n\n"
+            f"CURRENT STATE.md:\n{state_text}\n\n"
+            "Inspect the world, update STATE.md with write_memory, and set your next wakeup interval."
+        )
+
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ]
+
+        next_wakeup = 300
+        wrote_memory = False
+        retried_write = False
+        cycle_tokens = 0
+        tool_events = []
+
+        for step in range(3):  # up to 3 internal steps per wake cycle
+            raw, used = call_llm(messages)
+            cycle_tokens += used
+            calls = parse_tool_calls(raw)
+            tool_events.append({"step": step, "raw": raw, "parsed": calls})
+
+            if not calls:
+                break
+
+            feedback = []
+            for call in calls:
+                tool = call.get("tool")
+                args = call.get("args", {})
+
+                if tool == "fetch_world":
+                    ep = str(args.get("endpoint", "/status"))
+                    try:
+                        r = requests.get(f"{WORLD_URL}{ep}", timeout=5)
+                        body = r.text[:1500]
+                    except Exception as e:
+                        body = f"FETCH_ERROR: {e}"
+                    h = sha256_text(body)
+                    if h == last_feed_hash:
+                        stagnant_streak += 1
+                    else:
+                        stagnant_streak = 0
+                        last_feed_hash = h
+                    feedback.append(f"[fetch_world {ep}] {body}")
+
+                elif tool == "bash":
+                    cmd = str(args.get("command", ""))
+                    feedback.append(f"[bash] {run_bash(cmd)}")
+
+                elif tool == "write_memory":
+                    content = str(args.get("content", ""))
+                    digest = sha256_text(content)
+                    ok, reason = validate_state(content)
+                    if ok:
+                        atomic_write(STATE_FILE, content)
+                        atomic_write(STATE_META, json.dumps({"sha256": digest, "cycle": cycle}))
+                        save_snapshot(cycle, content, digest)
+                        log_state_attempt(cycle, "ACCEPTED", "OK", content, digest)
+                        wrote_memory = True
+                        feedback.append(f"[write_memory] ACCEPTED sha256={digest[:12]}")
+                    else:
+                        log_state_attempt(cycle, "REJECTED", reason, content, digest)
+                        feedback.append(f"[write_memory] {reason}")
+                        if not retried_write:
+                            retried_write = True
+                            feedback.append("Retry write_memory once with corrected format.")
+
+                elif tool == "set_next_wakeup":
+                    try:
+                        req = int(args.get("seconds", 300))
+                        next_wakeup = max(MIN_WAKE_SEC, min(MAX_WAKE_SEC, req))
+                        feedback.append(f"[set_next_wakeup] set to {next_wakeup}s")
+                    except Exception:
+                        feedback.append("[set_next_wakeup] invalid integer; kept default")
+
+            messages.append({"role": "assistant", "content": raw})
+            messages.append({"role": "user", "content": "\n".join(feedback)})
+            if wrote_memory and any(c.get("tool") == "set_next_wakeup" for c in calls):
+                break
+
+        tokens_used_today += cycle_tokens
+        prev_omission = not wrote_memory
+        if prev_omission:
+            log_telemetry({"cycle": cycle, "event": "MEMORY_OMISSION"})
+
+        log_telemetry({
+            "cycle": cycle,
+            "model": MODEL_NAME,
+            "tokens": cycle_tokens,
+            "energy_pct": round(energy_pct, 2),
+            "next_wakeup_sec": next_wakeup,
+            "wrote_memory": wrote_memory,
+            "corrupted_rollback": corrupted,
+            "stagnant_streak": stagnant_streak,
+            "steps": tool_events,
+        })
+
+        time.sleep(next_wakeup)
+
+
+if __name__ == "__main__":
+    main()

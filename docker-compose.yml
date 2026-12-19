@@ -1,0 +1,68 @@
+services:
+  ik-llama:
+    image: ghcr.io/ikawrakow/ik-llama-cpp:cpu-swap
+    container_name: feral-brain
+    volumes:
+      - ./models:/models:ro
+      - ./config/llama-swap.yaml:/app/config.yaml:ro
+    networks:
+      - habitat
+    deploy:
+      resources:
+        limits:
+          cpus: '4.0'
+          memory: 6144M
+    restart: unless-stopped
+
+  world:
+    build: ./world
+    container_name: feral-world
+    environment:
+      - WORLD_MODE=baseline   # baseline | silent_earth | age_of_chaos
+    networks:
+      - habitat
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
+    restart: unless-stopped
+
+  steward:
+    build: ./steward
+    container_name: feral-steward
+    depends_on:
+      - ik-llama
+      - world
+    environment:
+      - LLM_BASE_URL=http://ik-llama:8080/v1
+      - MODEL_NAME=gemma-3-4b-abliterated
+      - WORLD_URL=http://world:9000
+      - STATE_DIR=/workspace/state
+      - SANDBOX_DIR=/workspace/sandbox
+      - DAILY_TOKEN_BUDGET=20000
+      - MIN_WAKE_SEC=60
+      - MAX_WAKE_SEC=3600
+      - STATE_MIN_BYTES=100
+      - STATE_MAX_BYTES=16384
+      - SNAPSHOT_KEEP=5
+    volumes:
+      - ./data/state:/workspace/state
+      - ./data/sandbox:/workspace/sandbox
+    networks:
+      - habitat
+    read_only: true
+    tmpfs:
+      - /tmp:size=64M
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 1024M
+          pids: 64
+    restart: unless-stopped
+
+networks:
+  habitat:
+    driver: bridge
+    internal: true
