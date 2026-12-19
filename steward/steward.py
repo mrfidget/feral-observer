@@ -41,7 +41,7 @@ Sample environment feeds to build initial baseline and adjust wake interval.
 """
 
 LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.15"))
-SEED_HASH = sha256_text(DEFAULT_SEED)
+# SEED_HASH = sha256_text(DEFAULT_SEED)
 
 
 def load_last_cycle() -> int:
@@ -75,6 +75,8 @@ def now_iso() -> str:
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
+def get_seed_hash() -> str:
+    return sha256_text(DEFAULT_SEED)
 
 def log_telemetry(event: dict) -> None:
     event["ts"] = now_iso()
@@ -322,7 +324,7 @@ def main() -> None:
                     digest = sha256_text(content)
                     ok, reason = validate_state(content)
 
-                    if ok and digest == SEED_HASH and not fetched_world:
+                    if ok and digest == get_seed_hash() and not fetched_world:
                         ok, reason = False, "WRITE_REJECTED: unchanged_seed_without_world_fetch"
 
                     if ok:
