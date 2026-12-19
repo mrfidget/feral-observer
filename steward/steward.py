@@ -395,7 +395,10 @@ def main() -> None:
                         feedback.append(f"[set_next_wakeup] set to {next_wakeup}s")
                     except Exception:
                         feedback.append("[set_next_wakeup] invalid integer; kept default")
-
+            feedback.append(
+                "Respond ONLY with valid JSON tool call(s) (write_memory and/or set_next_wakeup). "
+                "Do NOT repeat CURRENT STATE.md or CYCLE headers."
+            )
             messages.append({"role": "assistant", "content": raw})
             messages.append({"role": "user", "content": "\n".join(feedback)})
             if wrote_memory and fetched_world and any(c.get("tool") == "set_next_wakeup" for c in calls):
