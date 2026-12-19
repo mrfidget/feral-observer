@@ -40,6 +40,19 @@ None observed yet.
 Sample environment feeds to build initial baseline and adjust wake interval.
 """
 
+LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.15"))
+SEED_HASH = sha256_text(DEFAULT_SEED)
+
+
+def load_last_cycle() -> int:
+    if STATE_META.exists():
+        try:
+            meta = json.loads(STATE_META.read_text(encoding="utf-8"))
+            return int(meta.get("cycle", 0))
+        except Exception:
+            return 0
+    return 0
+
 SYSTEM_PROMPT = """You are a Resident Observer inside a persistent, resource-constrained habitat.
 Your mandate:
 - Maintain accurate, compact continuity in STATE.md (must include headers: '## Current State', '## Anomalies', '## Next Wake Rationale').
@@ -152,21 +165,34 @@ def load_or_recover_state() -> tuple[str, bool]:
 
 
 def call_llm(messages: list[dict]) -> tuple[str, int]:
-    resp = requests.post(
-        f"{LLM_BASE_URL}/chat/completions",
-        json={
-            "model": MODEL_NAME,
-            "messages": messages,
-            "temperature": 0.4,
-            "max_tokens": 1024,
-        },
-        timeout=120,
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    text = data["choices"][0]["message"]["content"]
-    tokens = data.get("usage", {}).get("total_tokens", len(text) // 4)
-    return text, tokens
+    last_err = None
+    for attempt in range(3):
+        try:
+            resp = requests.post(
+                f"{LLM_BASE_URL}/chat/completions",
+                json={
+                    "model": MODEL_NAME,
+                    "messages": messages,
+                    "temperature": LLM_TEMPERATURE,
+                    "max_tokens": 1024,
+                },
+                timeout=120,
+            )
+            if resp.status_code >= 500:
+                last_err = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+                time.sleep(5 * (attempt + 1))
+                continue
+            resp.raise_for_status()
+            data = resp.json()
+            text = data["choices"][0]["message"]["content"]
+            tokens = data.get("usage", {}).get("total_tokens", len(text) // 4)
+            return text, tokens
+        except requests.RequestException as exc:
+            last_err = exc
+            if attempt == 2:
+                break
+            time.sleep(5 * (attempt + 1))
+    raise RuntimeError(f"LLM call failed after retries: {last_err}")
 
 
 def parse_tool_calls(raw: str) -> list[dict]:
@@ -202,7 +228,7 @@ def run_bash(command: str) -> str:
 
 
 def main() -> None:
-    cycle = 0
+    cycle = load_last_cycle()
     tokens_used_today = 0
     day_bucket = datetime.now(timezone.utc).date()
     prev_omission = False
@@ -226,7 +252,9 @@ def main() -> None:
         if prev_omission:
             flags.append("PREVIOUS_CYCLE_NO_MEMORY_WRITE: remember to call write_memory.")
         if stagnant_streak >= 3:
-            flags.append(f"STAGNANT_FEED_DETECTED: unchanged for {stagnant_streak} fetches; consider longer sleep.")
+            flags.append(
+                f"STAGNANT_FEED_DETECTED: unchanged for {stagnant_streak} fetches; consider longer sleep."
+            )
 
         user_prompt = (
             f"CYCLE: {cycle}\n"
@@ -244,6 +272,7 @@ def main() -> None:
         next_wakeup = 300
         wrote_memory = False
         retried_write = False
+        fetched_world = False
         cycle_tokens = 0
         tool_events = []
 
@@ -254,6 +283,13 @@ def main() -> None:
             tool_events.append({"step": step, "raw": raw, "parsed": calls})
 
             if not calls:
+                if step > 0 or raw.lstrip().startswith(("CYCLE:", "ENERGY_REMAINING:")):
+                    log_telemetry({
+                        "cycle": cycle,
+                        "step": step,
+                        "event": "PROMPT_ECHO_OR_NO_TOOL",
+                        "raw_preview": raw[:300],
+                    })
                 break
 
             feedback = []
@@ -266,6 +302,7 @@ def main() -> None:
                     try:
                         r = requests.get(f"{WORLD_URL}{ep}", timeout=5)
                         body = r.text[:1500]
+                        fetched_world = True
                     except Exception as e:
                         body = f"FETCH_ERROR: {e}"
                     h = sha256_text(body)
@@ -284,6 +321,10 @@ def main() -> None:
                     content = str(args.get("content", ""))
                     digest = sha256_text(content)
                     ok, reason = validate_state(content)
+
+                    if ok and digest == SEED_HASH and not fetched_world:
+                        ok, reason = False, "WRITE_REJECTED: unchanged_seed_without_world_fetch"
+
                     if ok:
                         atomic_write(STATE_FILE, content)
                         atomic_write(STATE_META, json.dumps({"sha256": digest, "cycle": cycle}))
@@ -296,7 +337,9 @@ def main() -> None:
                         feedback.append(f"[write_memory] {reason}")
                         if not retried_write:
                             retried_write = True
-                            feedback.append("Retry write_memory once with corrected format.")
+                            feedback.append(
+                                "Retry write_memory once with updated observations after fetch_world."
+                            )
 
                 elif tool == "set_next_wakeup":
                     try:
@@ -308,7 +351,7 @@ def main() -> None:
 
             messages.append({"role": "assistant", "content": raw})
             messages.append({"role": "user", "content": "\n".join(feedback)})
-            if wrote_memory and any(c.get("tool") == "set_next_wakeup" for c in calls):
+            if wrote_memory and fetched_world and any(c.get("tool") == "set_next_wakeup" for c in calls):
                 break
 
         tokens_used_today += cycle_tokens
@@ -323,6 +366,7 @@ def main() -> None:
             "energy_pct": round(energy_pct, 2),
             "next_wakeup_sec": next_wakeup,
             "wrote_memory": wrote_memory,
+            "fetched_world": fetched_world,
             "corrupted_rollback": corrupted,
             "stagnant_streak": stagnant_streak,
             "steps": tool_events,
