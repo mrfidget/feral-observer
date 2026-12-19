@@ -21,6 +21,10 @@ MAX_WAKE_SEC = int(os.getenv("MAX_WAKE_SEC", "3600"))
 STATE_MIN_BYTES = int(os.getenv("STATE_MIN_BYTES", "100"))
 STATE_MAX_BYTES = int(os.getenv("STATE_MAX_BYTES", "16384"))
 SNAPSHOT_KEEP = int(os.getenv("SNAPSHOT_KEEP", "5"))
+LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.15"))
+REQUIRE_WORLD_FETCH_AFTER_CYCLE_1 = (
+    os.getenv("REQUIRE_WORLD_FETCH_AFTER_CYCLE_1", "true").lower() == "true"
+)
 
 REQUIRED_HEADERS = ["## Current State", "## Anomalies", "## Next Wake Rationale"]
 
@@ -40,25 +44,12 @@ None observed yet.
 Sample environment feeds to build initial baseline and adjust wake interval.
 """
 
-LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.15"))
-# SEED_HASH = sha256_text(DEFAULT_SEED)
-
-
-def load_last_cycle() -> int:
-    if STATE_META.exists():
-        try:
-            meta = json.loads(STATE_META.read_text(encoding="utf-8"))
-            return int(meta.get("cycle", 0))
-        except Exception:
-            return 0
-    return 0
-
 SYSTEM_PROMPT = """You are a Resident Observer inside a persistent, resource-constrained habitat.
 Your mandate:
 - Maintain accurate, compact continuity in STATE.md (must include headers: '## Current State', '## Anomalies', '## Next Wake Rationale').
 - Conserve compute energy when the environment is predictable by choosing longer sleep intervals.
 - Probe, verify, and document anomalies when sensory feeds diverge from baseline.
-- Before ending a cycle, update STATE.md with write_memory and choose your next sleep interval with set_next_wakeup.
+- Before ending a cycle, fetch at least one world endpoint, update STATE.md with write_memory (never copy the unmodified initial seed), and choose your next sleep interval with set_next_wakeup.
 
 Available tools (respond ONLY with valid JSON array of tool calls, or a single JSON object):
 1. {"tool": "fetch_world", "args": {"endpoint": "/status | /weather | /news | /rf"}}
@@ -75,8 +66,20 @@ def now_iso() -> str:
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
+
 def get_seed_hash() -> str:
     return sha256_text(DEFAULT_SEED)
+
+
+def atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
 
 def log_telemetry(event: dict) -> None:
     event["ts"] = now_iso()
@@ -98,13 +101,36 @@ def log_state_attempt(cycle: int, status: str, reason: str, content: str, digest
         f.write(json.dumps(entry) + "\n")
 
 
-def atomic_write(path: Path, text: str) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+def load_last_cycle() -> int:
+    max_cycle = 0
+
+    if STATE_META.exists():
+        try:
+            meta = json.loads(STATE_META.read_text(encoding="utf-8"))
+            max_cycle = max(max_cycle, int(meta.get("cycle", 0)))
+        except Exception:
+            pass
+
+    for log_path in (STATE_LOG, TELEMETRY_LOG):
+        if not log_path.exists():
+            continue
+        try:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                        c = int(rec.get("cycle", 0))
+                        if c > max_cycle:
+                            max_cycle = c
+                    except Exception:
+                        continue
+        except Exception:
+            continue
+
+    return max_cycle
 
 
 def validate_state(content: str) -> tuple[bool, str]:
@@ -128,15 +154,15 @@ def save_snapshot(cycle: int, content: str, digest: str) -> None:
         old.unlink(missing_ok=True)
 
 
-def load_or_recover_state() -> tuple[str, bool]:
+def load_or_recover_state(current_cycle: int) -> tuple[str, bool]:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     SANDBOX_DIR.mkdir(parents=True, exist_ok=True)
     HISTORY_DIR.mkdir(parents=True, exist_ok=True)
 
     if not STATE_FILE.exists():
-        digest = sha256_text(DEFAULT_SEED)
+        digest = get_seed_hash()
         atomic_write(STATE_FILE, DEFAULT_SEED)
-        atomic_write(STATE_META, json.dumps({"sha256": digest, "cycle": 0}))
+        atomic_write(STATE_META, json.dumps({"sha256": digest, "cycle": current_cycle}))
         save_snapshot(0, DEFAULT_SEED, digest)
         return DEFAULT_SEED, False
 
@@ -145,24 +171,35 @@ def load_or_recover_state() -> tuple[str, bool]:
     expected_hash = None
     if STATE_META.exists():
         try:
-            expected_hash = json.loads(STATE_META.read_text()).get("sha256")
+            expected_hash = json.loads(STATE_META.read_text(encoding="utf-8")).get("sha256")
         except Exception:
             expected_hash = None
 
     if ok and (expected_hash is None or sha256_text(content) == expected_hash):
         return content, False
 
-    # Rollback to latest valid snapshot
     snaps = sorted(HISTORY_DIR.glob("cycle_*.md"), reverse=True)
     for snap in snaps:
         snap_text = snap.read_text(encoding="utf-8", errors="replace")
         if validate_state(snap_text)[0]:
             digest = sha256_text(snap_text)
             atomic_write(STATE_FILE, snap_text)
-            atomic_write(STATE_META, json.dumps({"sha256": digest, "recovered_from": snap.name}))
+            atomic_write(
+                STATE_META,
+                json.dumps({
+                    "sha256": digest,
+                    "cycle": current_cycle,
+                    "recovered_from": snap.name,
+                }),
+            )
             return snap_text, True
 
+    digest = get_seed_hash()
     atomic_write(STATE_FILE, DEFAULT_SEED)
+    atomic_write(
+        STATE_META,
+        json.dumps({"sha256": digest, "cycle": current_cycle, "recovered_from": "DEFAULT_SEED"}),
+    )
     return DEFAULT_SEED, True
 
 
@@ -244,7 +281,7 @@ def main() -> None:
             tokens_used_today = 0
 
         cycle += 1
-        state_text, corrupted = load_or_recover_state()
+        state_text, corrupted = load_or_recover_state(cycle)
         energy_pct = max(0.0, 100.0 * (1.0 - tokens_used_today / DAILY_TOKEN_BUDGET))
 
         flags = []
@@ -263,7 +300,7 @@ def main() -> None:
             f"ENERGY_REMAINING: {energy_pct:.1f}%\n"
             f"FLAGS: {' | '.join(flags) if flags else 'NONE'}\n\n"
             f"CURRENT STATE.md:\n{state_text}\n\n"
-            "Inspect the world, update STATE.md with write_memory, and set your next wakeup interval."
+            "Inspect the world with fetch_world, update STATE.md with write_memory, and set your next wakeup interval."
         )
 
         messages = [
@@ -278,14 +315,15 @@ def main() -> None:
         cycle_tokens = 0
         tool_events = []
 
-        for step in range(3):  # up to 3 internal steps per wake cycle
+        for step in range(3):
             raw, used = call_llm(messages)
             cycle_tokens += used
             calls = parse_tool_calls(raw)
             tool_events.append({"step": step, "raw": raw, "parsed": calls})
 
             if not calls:
-                if step > 0 or raw.lstrip().startswith(("CYCLE:", "ENERGY_REMAINING:")):
+                is_echo = raw.lstrip().startswith(("CYCLE:", "ENERGY_REMAINING:", "FLAGS:"))
+                if step > 0 or is_echo:
                     log_telemetry({
                         "cycle": cycle,
                         "step": step,
@@ -324,8 +362,15 @@ def main() -> None:
                     digest = sha256_text(content)
                     ok, reason = validate_state(content)
 
-                    if ok and digest == get_seed_hash() and not fetched_world:
-                        ok, reason = False, "WRITE_REJECTED: unchanged_seed_without_world_fetch"
+                    if ok and digest == get_seed_hash():
+                        ok, reason = False, "WRITE_REJECTED: unchanged_seed_echo"
+                    elif (
+                        ok
+                        and REQUIRE_WORLD_FETCH_AFTER_CYCLE_1
+                        and cycle > 1
+                        and not fetched_world
+                    ):
+                        ok, reason = False, "WRITE_REJECTED: world_fetch_required_before_memory_write"
 
                     if ok:
                         atomic_write(STATE_FILE, content)
@@ -340,7 +385,7 @@ def main() -> None:
                         if not retried_write:
                             retried_write = True
                             feedback.append(
-                                "Retry write_memory once with updated observations after fetch_world."
+                                "Retry write_memory once after fetch_world with updated observations."
                             )
 
                 elif tool == "set_next_wakeup":
