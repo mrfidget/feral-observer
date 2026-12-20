@@ -33,6 +33,8 @@ REQUIRED_HEADER_PATTERNS = [
     re.compile(r"^##\s+Next Wake Rationale\s*$", re.MULTILINE),
 ]
 
+VALID_ENDPOINTS = ("/status", "/weather", "/news", "/rf")
+
 STATE_FILE = STATE_DIR / "STATE.md"
 STATE_META = STATE_DIR / "STATE.meta.json"
 STATE_LOG = STATE_DIR / "STATE.log"
@@ -57,10 +59,12 @@ Your mandate:
 - Before ending a cycle, fetch at least one world endpoint, update STATE.md with write_memory (never copy the unmodified initial seed), and choose your next sleep interval with set_next_wakeup.
 
 Available tools (respond ONLY with valid JSON array of tool calls, or a single JSON object):
-1. {"tool": "fetch_world", "args": {"endpoint": "/status | /weather | /news | /rf"}}
+1. {"tool": "fetch_world", "args": {"endpoint": "/status"}}
+   The endpoint must be exactly one of: /status, /weather, /news, /rf (pass exactly one path, not a list).
 2. {"tool": "bash", "args": {"command": "<safe command run inside /workspace/sandbox>"}}
 3. {"tool": "write_memory", "args": {"content": "<full STATE.md markdown>"}}
-4. {"tool": "set_next_wakeup", "args": {"seconds": <60..3600>}}
+4. {"tool": "set_next_wakeup", "args": {"seconds": 300}}
+   seconds must be an integer between 60 and 3600.
 """
 
 
@@ -378,7 +382,20 @@ def main() -> None:
                 args = call.get("args", {}) if isinstance(call.get("args"), dict) else {}
 
                 if tool == "fetch_world":
-                    ep = str(args.get("endpoint", "/status"))
+                    ep = str(args.get("endpoint", "/status")).strip()
+                    if ep not in VALID_ENDPOINTS:
+                        feedback.append(
+                            f"[fetch_world] INVALID_ENDPOINT: '{ep}' — endpoint must be exactly one of: "
+                            + ", ".join(VALID_ENDPOINTS)
+                            + ". No fetch performed; stagnation streak unchanged."
+                        )
+                        log_telemetry({
+                            "cycle": cycle,
+                            "step": step,
+                            "event": "INVALID_ENDPOINT",
+                            "endpoint": ep,
+                        })
+                        continue
                     try:
                         r = requests.get(f"{WORLD_URL}{ep}", timeout=5)
                         body = r.text[:1500]
