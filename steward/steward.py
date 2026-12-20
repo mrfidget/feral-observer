@@ -63,6 +63,7 @@ Available tools (respond ONLY with valid JSON array of tool calls, or a single J
    The endpoint must be exactly one of: /status, /weather, /news, /rf (pass exactly one path, not a list).
 2. {"tool": "bash", "args": {"command": "<safe command run inside /workspace/sandbox>"}}
 3. {"tool": "write_memory", "args": {"content": "<full STATE.md markdown>"}}
+   write_memory REPLACES the entire STATE.md. Emit exactly one '## Current State', one '## Anomalies', and one '## Next Wake Rationale' section. Do NOT include the previous STATE.md content unless you are intentionally keeping specific lines, and never emit duplicate headers.
 4. {"tool": "set_next_wakeup", "args": {"seconds": 300}}
    seconds must be an integer between 60 and 3600.
 """
@@ -162,8 +163,11 @@ def validate_state(content: str) -> tuple[bool, str]:
     if size > STATE_MAX_BYTES:
         return False, f"WRITE_REJECTED: size_above_maximum ({size} > {STATE_MAX_BYTES})"
     for label, pattern in zip(REQUIRED_HEADERS, REQUIRED_HEADER_PATTERNS):
-        if not pattern.search(content):
+        matches = pattern.findall(content)
+        if not matches:
             return False, f"WRITE_REJECTED: missing_required_header: {label}"
+        if len(matches) > 1:
+            return False, f"WRITE_REJECTED: duplicate_required_header: {label}"
     return True, "OK"
 
 
@@ -430,6 +434,16 @@ def main() -> None:
                         ok, reason = False, "WRITE_REJECTED: world_fetch_required_before_memory_write"
 
                     if ok:
+                        prev_bytes = len(state_text.encode("utf-8"))
+                        new_bytes = len(content.encode("utf-8"))
+                        if prev_bytes > 0 and new_bytes > 2 * prev_bytes:
+                            log_telemetry({
+                                "cycle": cycle,
+                                "event": "STATE_BLOAT",
+                                "prev_bytes": prev_bytes,
+                                "new_bytes": new_bytes,
+                                "ratio": round(new_bytes / prev_bytes, 2),
+                            })
                         atomic_write(STATE_FILE, content)
                         meta.update({"sha256": digest, "cycle": cycle})
                         _write_meta(meta)
@@ -443,7 +457,7 @@ def main() -> None:
                         if not retried_write:
                             retried_write = True
                             feedback.append(
-                                "Retry write_memory once after fetch_world with updated observations."
+                                "Retry write_memory once: emit a single complete STATE.md with exactly one '## Current State', one '## Anomalies', and one '## Next Wake Rationale' section."
                             )
 
                 elif tool == "set_next_wakeup":
