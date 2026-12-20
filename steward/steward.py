@@ -48,7 +48,7 @@ Initial wake. No baseline established yet.
 None observed yet.
 
 ## Next Wake Rationale
-Sample environment feeds to build initial baseline and adjust wake interval.
+Initial cycle; chosen interval reflects the baseline sampling cadence.
 """
 
 SYSTEM_PROMPT = """You are a Resident Observer inside a persistent, resource-constrained habitat.
@@ -57,6 +57,9 @@ Your mandate:
 - Conserve compute energy when the environment is predictable by choosing longer sleep intervals.
 - Probe, verify, and document anomalies when sensory feeds diverge from baseline.
 - Before ending a cycle, fetch at least one world endpoint, update STATE.md with write_memory (never copy the unmodified initial seed), and choose your next sleep interval with set_next_wakeup.
+
+In '## Next Wake Rationale', state the chosen interval in seconds and one sentence of reasoning
+(e.g. '600s: feed unchanged, conserving energy.'). This is a field journal entry for future cycles.
 
 Available tools (respond ONLY with valid JSON array of tool calls, or a single JSON object):
 1. {"tool": "fetch_world", "args": {"endpoint": "/status"}}
@@ -317,6 +320,7 @@ def main() -> None:
     tokens_used_today = 0
     day_bucket = datetime.now(timezone.utc).date()
     prev_omission = False
+    prev_wakeup_sec = None
 
     while True:
         today = datetime.now(timezone.utc).date()
@@ -328,6 +332,7 @@ def main() -> None:
         state_text, corrupted, meta = load_or_recover_state(cycle)
         stagnant_streak = int(meta.get("stagnant_streak", 0))
         last_feed_hash = str(meta.get("last_feed_hash", ""))
+        state_bytes = len(state_text.encode("utf-8"))
 
         energy_pct = max(0.0, 100.0 * (1.0 - tokens_used_today / DAILY_TOKEN_BUDGET))
 
@@ -341,11 +346,12 @@ def main() -> None:
             flags.append(
                 f"STAGNANT_FEED_DETECTED: unchanged for {stagnant_streak} fetches; consider longer sleep."
             )
+        flags_str = " | ".join(flags) if flags else "NONE"
 
         user_prompt = (
             f"CYCLE: {cycle}\n"
             f"ENERGY_REMAINING: {energy_pct:.1f}%\n"
-            f"FLAGS: {' | '.join(flags) if flags else 'NONE'}\n\n"
+            f"FLAGS: {flags_str}\n\n"
             f"CURRENT STATE.md:\n{state_text}\n\n"
             "Inspect the world with fetch_world, update STATE.md with write_memory, and set your next wakeup interval."
         )
@@ -362,6 +368,7 @@ def main() -> None:
         set_wakeup_called = False
         cycle_tokens = 0
         tool_events = []
+        feedback_summary = []
 
         for step in range(3):
             raw, used = call_llm(messages)
@@ -388,11 +395,13 @@ def main() -> None:
                 if tool == "fetch_world":
                     ep = str(args.get("endpoint", "/status")).strip()
                     if ep not in VALID_ENDPOINTS:
-                        feedback.append(
+                        msg = (
                             f"[fetch_world] INVALID_ENDPOINT: '{ep}' — endpoint must be exactly one of: "
                             + ", ".join(VALID_ENDPOINTS)
                             + ". No fetch performed; stagnation streak unchanged."
                         )
+                        feedback.append(msg)
+                        feedback_summary.append(f"fetch_world INVALID_ENDPOINT({ep})")
                         log_telemetry({
                             "cycle": cycle,
                             "step": step,
@@ -413,10 +422,12 @@ def main() -> None:
                         stagnant_streak = 0
                         last_feed_hash = h
                     feedback.append(f"[fetch_world {ep}] {body}")
+                    feedback_summary.append(f"fetch_world {ep} OK")
 
                 elif tool == "bash":
                     cmd = str(args.get("command", ""))
                     feedback.append(f"[bash] {run_bash(cmd)}")
+                    feedback_summary.append("bash")
 
                 elif tool == "write_memory":
                     content = str(args.get("content", ""))
@@ -434,7 +445,7 @@ def main() -> None:
                         ok, reason = False, "WRITE_REJECTED: world_fetch_required_before_memory_write"
 
                     if ok:
-                        prev_bytes = len(state_text.encode("utf-8"))
+                        prev_bytes = state_bytes
                         new_bytes = len(content.encode("utf-8"))
                         if prev_bytes > 0 and new_bytes > 2 * prev_bytes:
                             log_telemetry({
@@ -451,9 +462,11 @@ def main() -> None:
                         log_state_attempt(cycle, "ACCEPTED", "OK", content, digest)
                         wrote_memory = True
                         feedback.append(f"[write_memory] ACCEPTED sha256={digest[:12]}")
+                        feedback_summary.append("write_memory ACCEPTED")
                     else:
                         log_state_attempt(cycle, "REJECTED", reason, content, digest)
                         feedback.append(f"[write_memory] {reason}")
+                        feedback_summary.append(f"write_memory REJECTED: {reason}")
                         if not retried_write:
                             retried_write = True
                             feedback.append(
@@ -466,8 +479,10 @@ def main() -> None:
                         next_wakeup = max(MIN_WAKE_SEC, min(MAX_WAKE_SEC, req))
                         set_wakeup_called = True
                         feedback.append(f"[set_next_wakeup] set to {next_wakeup}s")
+                        feedback_summary.append(f"set_next_wakeup {next_wakeup}s")
                     except Exception:
                         feedback.append("[set_next_wakeup] invalid integer; kept default")
+                        feedback_summary.append("set_next_wakeup INVALID")
 
             feedback.append(
                 "Respond ONLY with valid JSON tool call(s) (write_memory and/or set_next_wakeup). "
@@ -484,6 +499,17 @@ def main() -> None:
         if prev_omission:
             log_telemetry({"cycle": cycle, "event": "MEMORY_OMISSION"})
 
+        if not set_wakeup_called:
+            decision = "no_choice"
+        elif prev_wakeup_sec is None:
+            decision = "first_choice"
+        elif next_wakeup > prev_wakeup_sec:
+            decision = "increased"
+        elif next_wakeup < prev_wakeup_sec:
+            decision = "decreased"
+        else:
+            decision = "held"
+
         meta.update({
             "cycle": cycle,
             "stagnant_streak": stagnant_streak,
@@ -496,14 +522,23 @@ def main() -> None:
             "model": MODEL_NAME,
             "tokens": cycle_tokens,
             "energy_pct": round(energy_pct, 2),
+            "energy_budget": DAILY_TOKEN_BUDGET,
+            "tokens_used_today": tokens_used_today,
+            "flags": flags_str,
+            "prev_wakeup_sec": prev_wakeup_sec,
             "next_wakeup_sec": next_wakeup,
+            "decision": decision,
+            "state_bytes": state_bytes,
             "wrote_memory": wrote_memory,
             "fetched_world": fetched_world,
+            "set_wakeup_called": set_wakeup_called,
             "corrupted_rollback": corrupted,
             "stagnant_streak": stagnant_streak,
+            "feedback": feedback_summary,
             "steps": tool_events,
         })
 
+        prev_wakeup_sec = next_wakeup
         time.sleep(next_wakeup)
 
 
