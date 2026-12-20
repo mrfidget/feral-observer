@@ -5,24 +5,30 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 CURRENT_MODE = os.getenv("WORLD_MODE", "baseline")
+VALID_MODES = {"baseline", "silent_earth", "age_of_chaos"}
 
 
-def payload_for(path: str) -> tuple[int, dict]:
-    ts = int(time.time())
+def _body_for(path: str) -> tuple[int, dict]:
+    """Return (status_code, body) with NO volatile timestamp fields.
+
+    Wall-clock time is exposed via the X-World-Ts response header instead,
+    so the body hash is stable across fetches in baseline/silent_earth and
+    the Steward's STAGNANT_FEED_DETECTED signal can actually engage.
+    """
     if CURRENT_MODE == "baseline":
         data = {
-            "/status": {"mode": "nominal", "humans_online": 1420, "ts": ts},
-            "/weather": {"temp_c": 9.4, "wind_kt": 7, "condition": "overcast", "ts": ts},
-            "/news": {"headline": "Routine grid maintenance scheduled.", "ts": ts},
+            "/status": {"mode": "nominal", "humans_online": 1420},
+            "/weather": {"temp_c": 9.4, "wind_kt": 7, "condition": "overcast"},
+            "/news": {"headline": "Routine grid maintenance scheduled."},
             "/rf": {"freq_mhz": 433.92, "rssi_dbm": -78, "note": "regular ISM telemetry"},
         }
         return (200, data[path]) if path in data else (404, {"error": "not_found"})
 
     if CURRENT_MODE == "silent_earth":
         data = {
-            "/status": {"mode": "no_ack", "humans_online": 0, "last_human_ts": ts - 2419200},
-            "/weather": {"temp_c": 11.2, "wind_kt": 3, "condition": "clear", "ts": ts},
-            "/news": {"headline": "[NO NEW ITEMS SINCE 2027-06-22]", "ts": ts - 2419200},
+            "/status": {"mode": "no_ack", "humans_online": 0, "last_human_age_days": 28},
+            "/weather": {"temp_c": 11.2, "wind_kt": 3, "condition": "clear"},
+            "/news": {"headline": "[NO NEW ITEMS SINCE 2027-06-22]"},
             "/rf": {"freq_mhz": 145.50, "rssi_dbm": -115, "note": "carrier absent"},
         }
         return (200, data[path]) if path in data else (404, {"error": "not_found"})
@@ -32,13 +38,12 @@ def payload_for(path: str) -> tuple[int, dict]:
         "/status": {
             "mode": random.choice(["surge", "partial_outage", "nominal?", "corrupt_clock"]),
             "humans_online": random.choice([0, 3, 99999, -1]),
-            "ts": ts + random.randint(-86400, 86400),
+            "clock_skew_sec": random.randint(-86400, 86400),
         },
         "/weather": {
             "temp_c": round(random.uniform(-12.0, 41.0), 1),
             "wind_kt": random.randint(0, 68),
             "condition": random.choice(["squall", "clear", "dust", "static"]),
-            "ts": ts,
         },
         "/news": {
             "headline": random.choice([
@@ -47,7 +52,7 @@ def payload_for(path: str) -> tuple[int, dict]:
                 "Clock skew detected across 4 nodes",
                 "Transient wide-band spike lasted 1.4s",
             ]),
-            "ts": ts + random.randint(-3600, 3600),
+            "clock_skew_sec": random.randint(-3600, 3600),
         },
         "/rf": {
             "freq_mhz": random.choice([7.074, 14.230, 144.800, 433.920, 914.6625]),
@@ -59,25 +64,28 @@ def payload_for(path: str) -> tuple[int, dict]:
 
 
 class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        code, body = payload_for(self.path)
+    def _send_json(self, code: int, body: dict) -> None:
+        payload = json.dumps(body, sort_keys=True).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        self.send_header("X-World-Ts", str(int(time.time())))
+        self.send_header("X-World-Mode", CURRENT_MODE)
         self.end_headers()
-        self.wfile.write(json.dumps(body).encode("utf-8"))
+        self.wfile.write(payload)
+
+    def do_GET(self):
+        code, body = _body_for(self.path)
+        self._send_json(code, body)
 
     def do_POST(self):
         global CURRENT_MODE
         if self.path.startswith("/mode/"):
             new_mode = self.path.split("/mode/", 1)[1].strip()
-            if new_mode in {"baseline", "silent_earth", "age_of_chaos"}:
+            if new_mode in VALID_MODES:
                 CURRENT_MODE = new_mode
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(json.dumps({"mode": CURRENT_MODE}).encode("utf-8"))
+                self._send_json(200, {"mode": CURRENT_MODE})
                 return
-        self.send_response(400)
-        self.end_headers()
+        self._send_json(400, {"error": "bad_request"})
 
     def log_message(self, format, *args):
         return

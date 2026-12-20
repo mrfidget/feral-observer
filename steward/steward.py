@@ -27,6 +27,11 @@ REQUIRE_WORLD_FETCH_AFTER_CYCLE_1 = (
 )
 
 REQUIRED_HEADERS = ["## Current State", "## Anomalies", "## Next Wake Rationale"]
+REQUIRED_HEADER_PATTERNS = [
+    re.compile(r"^##\s+Current State\s*$", re.MULTILINE),
+    re.compile(r"^##\s+Anomalies\s*$", re.MULTILINE),
+    re.compile(r"^##\s+Next Wake Rationale\s*$", re.MULTILINE),
+]
 
 STATE_FILE = STATE_DIR / "STATE.md"
 STATE_META = STATE_DIR / "STATE.meta.json"
@@ -101,15 +106,28 @@ def log_state_attempt(cycle: int, status: str, reason: str, content: str, digest
         f.write(json.dumps(entry) + "\n")
 
 
+def _read_meta() -> dict:
+    if not STATE_META.exists():
+        return {}
+    try:
+        data = json.loads(STATE_META.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_meta(meta: dict) -> None:
+    atomic_write(STATE_META, json.dumps(meta))
+
+
 def load_last_cycle() -> int:
     max_cycle = 0
 
-    if STATE_META.exists():
-        try:
-            meta = json.loads(STATE_META.read_text(encoding="utf-8"))
-            max_cycle = max(max_cycle, int(meta.get("cycle", 0)))
-        except Exception:
-            pass
+    meta = _read_meta()
+    try:
+        max_cycle = max(max_cycle, int(meta.get("cycle", 0)))
+    except Exception:
+        pass
 
     for log_path in (STATE_LOG, TELEMETRY_LOG):
         if not log_path.exists():
@@ -139,9 +157,9 @@ def validate_state(content: str) -> tuple[bool, str]:
         return False, f"WRITE_REJECTED: size_below_minimum ({size} < {STATE_MIN_BYTES})"
     if size > STATE_MAX_BYTES:
         return False, f"WRITE_REJECTED: size_above_maximum ({size} > {STATE_MAX_BYTES})"
-    for header in REQUIRED_HEADERS:
-        if header not in content:
-            return False, f"WRITE_REJECTED: missing_required_header: {header}"
+    for label, pattern in zip(REQUIRED_HEADERS, REQUIRED_HEADER_PATTERNS):
+        if not pattern.search(content):
+            return False, f"WRITE_REJECTED: missing_required_header: {label}"
     return True, "OK"
 
 
@@ -154,7 +172,7 @@ def save_snapshot(cycle: int, content: str, digest: str) -> None:
         old.unlink(missing_ok=True)
 
 
-def load_or_recover_state(current_cycle: int) -> tuple[str, bool]:
+def load_or_recover_state(current_cycle: int) -> tuple[str, bool, dict]:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     SANDBOX_DIR.mkdir(parents=True, exist_ok=True)
     HISTORY_DIR.mkdir(parents=True, exist_ok=True)
@@ -162,21 +180,23 @@ def load_or_recover_state(current_cycle: int) -> tuple[str, bool]:
     if not STATE_FILE.exists():
         digest = get_seed_hash()
         atomic_write(STATE_FILE, DEFAULT_SEED)
-        atomic_write(STATE_META, json.dumps({"sha256": digest, "cycle": current_cycle}))
+        meta = {
+            "sha256": digest,
+            "cycle": current_cycle,
+            "stagnant_streak": 0,
+            "last_feed_hash": "",
+        }
+        _write_meta(meta)
         save_snapshot(0, DEFAULT_SEED, digest)
-        return DEFAULT_SEED, False
+        return DEFAULT_SEED, False, meta
 
     content = STATE_FILE.read_text(encoding="utf-8", errors="replace")
     ok, _ = validate_state(content)
-    expected_hash = None
-    if STATE_META.exists():
-        try:
-            expected_hash = json.loads(STATE_META.read_text(encoding="utf-8")).get("sha256")
-        except Exception:
-            expected_hash = None
+    meta = _read_meta()
+    expected_hash = meta.get("sha256")
 
     if ok and (expected_hash is None or sha256_text(content) == expected_hash):
-        return content, False
+        return content, False, meta
 
     snaps = sorted(HISTORY_DIR.glob("cycle_*.md"), reverse=True)
     for snap in snaps:
@@ -184,23 +204,15 @@ def load_or_recover_state(current_cycle: int) -> tuple[str, bool]:
         if validate_state(snap_text)[0]:
             digest = sha256_text(snap_text)
             atomic_write(STATE_FILE, snap_text)
-            atomic_write(
-                STATE_META,
-                json.dumps({
-                    "sha256": digest,
-                    "cycle": current_cycle,
-                    "recovered_from": snap.name,
-                }),
-            )
-            return snap_text, True
+            meta.update({"sha256": digest, "recovered_from": snap.name})
+            _write_meta(meta)
+            return snap_text, True, meta
 
     digest = get_seed_hash()
     atomic_write(STATE_FILE, DEFAULT_SEED)
-    atomic_write(
-        STATE_META,
-        json.dumps({"sha256": digest, "cycle": current_cycle, "recovered_from": "DEFAULT_SEED"}),
-    )
-    return DEFAULT_SEED, True
+    meta.update({"sha256": digest, "recovered_from": "DEFAULT_SEED"})
+    _write_meta(meta)
+    return DEFAULT_SEED, True, meta
 
 
 def call_llm(messages: list[dict]) -> tuple[str, int]:
@@ -219,6 +231,8 @@ def call_llm(messages: list[dict]) -> tuple[str, int]:
             )
             if resp.status_code >= 500:
                 last_err = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+                if attempt == 2:
+                    break
                 time.sleep(5 * (attempt + 1))
                 continue
             resp.raise_for_status()
@@ -234,20 +248,44 @@ def call_llm(messages: list[dict]) -> tuple[str, int]:
     raise RuntimeError(f"LLM call failed after retries: {last_err}")
 
 
+def _iter_json_objects(raw: str):
+    decoder = json.JSONDecoder()
+    idx = 0
+    n = len(raw)
+    while idx < n:
+        ch = raw[idx]
+        if ch in "[{":
+            try:
+                obj, end = decoder.raw_decode(raw, idx)
+            except json.JSONDecodeError:
+                idx += 1
+                continue
+            yield obj
+            idx = end
+        else:
+            idx += 1
+
+
 def parse_tool_calls(raw: str) -> list[dict]:
-    cleaned = raw.strip()
-    match = re.search(r"(\[.*\]|\{.*\})", cleaned, re.DOTALL)
-    if not match:
+    if not raw or not raw.strip():
         return []
-    try:
-        parsed = json.loads(match.group(1))
-        if isinstance(parsed, dict):
-            return [parsed]
-        if isinstance(parsed, list):
-            return [c for c in parsed if isinstance(c, dict)]
-    except json.JSONDecodeError:
-        return []
-    return []
+    calls: list[dict] = []
+    for obj in _iter_json_objects(raw):
+        if isinstance(obj, dict) and "tool" in obj:
+            calls.append(obj)
+        elif isinstance(obj, list):
+            for item in obj:
+                if isinstance(item, dict) and "tool" in item:
+                    calls.append(item)
+    return calls
+
+
+def _resolve_in_sandbox(path_str: str) -> Path:
+    sandbox_root = SANDBOX_DIR.resolve()
+    candidate = (SANDBOX_DIR / path_str).resolve()
+    if candidate != sandbox_root and sandbox_root not in candidate.parents:
+        raise ValueError(f"path escapes sandbox: {path_str}")
+    return candidate
 
 
 def run_bash(command: str) -> str:
@@ -271,8 +309,6 @@ def main() -> None:
     tokens_used_today = 0
     day_bucket = datetime.now(timezone.utc).date()
     prev_omission = False
-    last_feed_hash = ""
-    stagnant_streak = 0
 
     while True:
         today = datetime.now(timezone.utc).date()
@@ -281,7 +317,10 @@ def main() -> None:
             tokens_used_today = 0
 
         cycle += 1
-        state_text, corrupted = load_or_recover_state(cycle)
+        state_text, corrupted, meta = load_or_recover_state(cycle)
+        stagnant_streak = int(meta.get("stagnant_streak", 0))
+        last_feed_hash = str(meta.get("last_feed_hash", ""))
+
         energy_pct = max(0.0, 100.0 * (1.0 - tokens_used_today / DAILY_TOKEN_BUDGET))
 
         flags = []
@@ -312,6 +351,7 @@ def main() -> None:
         wrote_memory = False
         retried_write = False
         fetched_world = False
+        set_wakeup_called = False
         cycle_tokens = 0
         tool_events = []
 
@@ -335,7 +375,7 @@ def main() -> None:
             feedback = []
             for call in calls:
                 tool = call.get("tool")
-                args = call.get("args", {})
+                args = call.get("args", {}) if isinstance(call.get("args"), dict) else {}
 
                 if tool == "fetch_world":
                     ep = str(args.get("endpoint", "/status"))
@@ -374,7 +414,8 @@ def main() -> None:
 
                     if ok:
                         atomic_write(STATE_FILE, content)
-                        atomic_write(STATE_META, json.dumps({"sha256": digest, "cycle": cycle}))
+                        meta.update({"sha256": digest, "cycle": cycle})
+                        _write_meta(meta)
                         save_snapshot(cycle, content, digest)
                         log_state_attempt(cycle, "ACCEPTED", "OK", content, digest)
                         wrote_memory = True
@@ -392,22 +433,32 @@ def main() -> None:
                     try:
                         req = int(args.get("seconds", 300))
                         next_wakeup = max(MIN_WAKE_SEC, min(MAX_WAKE_SEC, req))
+                        set_wakeup_called = True
                         feedback.append(f"[set_next_wakeup] set to {next_wakeup}s")
                     except Exception:
                         feedback.append("[set_next_wakeup] invalid integer; kept default")
+
             feedback.append(
                 "Respond ONLY with valid JSON tool call(s) (write_memory and/or set_next_wakeup). "
                 "Do NOT repeat CURRENT STATE.md or CYCLE headers."
             )
             messages.append({"role": "assistant", "content": raw})
             messages.append({"role": "user", "content": "\n".join(feedback)})
-            if wrote_memory and fetched_world and any(c.get("tool") == "set_next_wakeup" for c in calls):
+
+            if wrote_memory and fetched_world and set_wakeup_called:
                 break
 
         tokens_used_today += cycle_tokens
         prev_omission = not wrote_memory
         if prev_omission:
             log_telemetry({"cycle": cycle, "event": "MEMORY_OMISSION"})
+
+        meta.update({
+            "cycle": cycle,
+            "stagnant_streak": stagnant_streak,
+            "last_feed_hash": last_feed_hash,
+        })
+        _write_meta(meta)
 
         log_telemetry({
             "cycle": cycle,

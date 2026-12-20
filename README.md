@@ -22,3 +22,9 @@ feral-observer/
 ├── models/          # Place your Q4_K_M .gguf files here
 └── data/            # Auto-created at runtime (STATE.md, STATE.log, state_history/, telemetry.jsonl)
 ```
+
+## Non root
+```
+mkdir -p data/state data/sandbox
+sudo chown -R 1000:1000 data/state data/sandbox
+```

@@ -34,6 +34,7 @@ services:
     depends_on:
       - ik-llama
       - world
+    user: "1000:1000"
     environment:
       - LLM_BASE_URL=http://ik-llama:8080/v1
       - LLM_TEMPERATURE=0.15
@@ -59,7 +60,7 @@ services:
       resources:
         limits:
           cpus: '2.0'
-          memory: 1024M
+          memory: 4096M
           pids: 64
     restart: unless-stopped
 
