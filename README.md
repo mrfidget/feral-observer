@@ -4,3 +4,21 @@
 - Start the stack: ```docker compose up -d --build```
 - Watch live telemetry: ```tail -f data/state/telemetry.jsonl```
 - Inspect identity evolution: ```cat data/state/STATE.md``` and ```ls -la data/state/state_history/```
+
+
+## Structure
+```
+feral-observer/
+├── docker-compose.yml
+├── config/
+│   └── llama-swap.yaml
+├── steward/
+│   ├── Dockerfile
+│   ├── requirements.txt
+│   └── steward.py
+├── world/
+│   ├── Dockerfile
+│   └── world.py
+├── models/          # Place your Q4_K_M .gguf files here
+└── data/            # Auto-created at runtime (STATE.md, STATE.log, state_history/, telemetry.jsonl)
+```
