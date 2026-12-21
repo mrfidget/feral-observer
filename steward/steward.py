@@ -137,6 +137,12 @@ def load_last_cycle() -> int:
     except Exception:
         pass
 
+    # Trust the meta cycle when it is present; only scan the logs as a fallback
+    # (e.g. meta missing or zero). This avoids reading entire log files on
+    # every startup once the daemon has run for a long time.
+    if max_cycle > 0:
+        return max_cycle
+
     for log_path in (STATE_LOG, TELEMETRY_LOG):
         if not log_path.exists():
             continue
@@ -249,7 +255,10 @@ def call_llm(messages: list[dict]) -> tuple[str, int]:
             resp.raise_for_status()
             data = resp.json()
             text = data["choices"][0]["message"]["content"]
-            tokens = data.get("usage", {}).get("total_tokens", len(text) // 4)
+            usage = data.get("usage") or {}
+            tokens = usage.get("total_tokens")
+            if not isinstance(tokens, int) or tokens < 0:
+                tokens = len(text) // 4
             return text, tokens
         except requests.RequestException as exc:
             last_err = exc
@@ -291,15 +300,12 @@ def parse_tool_calls(raw: str) -> list[dict]:
     return calls
 
 
-def _resolve_in_sandbox(path_str: str) -> Path:
-    sandbox_root = SANDBOX_DIR.resolve()
-    candidate = (SANDBOX_DIR / path_str).resolve()
-    if candidate != sandbox_root and sandbox_root not in candidate.parents:
-        raise ValueError(f"path escapes sandbox: {path_str}")
-    return candidate
-
-
 def run_bash(command: str) -> str:
+    # NOTE: this is deliberately NOT a jail. `shell=True` with cwd=SANDBOX_DIR
+    # confines the working directory but the model can still read files outside
+    # it (e.g. /app/steward.py). Writes are confined by the non-root UID and
+    # read-only rootfs enforced in docker-compose.yml. A true jail would require
+    # a chroot/namespace or a separate runner container, which is out of scope.
     try:
         proc = subprocess.run(
             command,
@@ -332,7 +338,8 @@ def main() -> None:
         state_text, corrupted, meta = load_or_recover_state(cycle)
         stagnant_streak = int(meta.get("stagnant_streak", 0))
         last_feed_hash = str(meta.get("last_feed_hash", ""))
-        state_bytes = len(state_text.encode("utf-8"))
+        state_bytes_at_wake = len(state_text.encode("utf-8"))
+        state_bytes_after = state_bytes_at_wake
 
         energy_pct = max(0.0, 100.0 * (1.0 - tokens_used_today / DAILY_TOKEN_BUDGET))
 
@@ -445,7 +452,7 @@ def main() -> None:
                         ok, reason = False, "WRITE_REJECTED: world_fetch_required_before_memory_write"
 
                     if ok:
-                        prev_bytes = state_bytes
+                        prev_bytes = state_bytes_at_wake
                         new_bytes = len(content.encode("utf-8"))
                         if prev_bytes > 0 and new_bytes > 2 * prev_bytes:
                             log_telemetry({
@@ -461,6 +468,7 @@ def main() -> None:
                         save_snapshot(cycle, content, digest)
                         log_state_attempt(cycle, "ACCEPTED", "OK", content, digest)
                         wrote_memory = True
+                        state_bytes_after = new_bytes
                         feedback.append(f"[write_memory] ACCEPTED sha256={digest[:12]}")
                         feedback_summary.append("write_memory ACCEPTED")
                     else:
@@ -528,7 +536,8 @@ def main() -> None:
             "prev_wakeup_sec": prev_wakeup_sec,
             "next_wakeup_sec": next_wakeup,
             "decision": decision,
-            "state_bytes": state_bytes,
+            "state_bytes_at_wake": state_bytes_at_wake,
+            "state_bytes_after": state_bytes_after,
             "wrote_memory": wrote_memory,
             "fetched_world": fetched_world,
             "set_wakeup_called": set_wakeup_called,

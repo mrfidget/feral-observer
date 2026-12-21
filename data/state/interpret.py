@@ -15,10 +15,6 @@ TELEMETRY_PATH = Path(sys.argv[1] if len(sys.argv) > 1 else "data/state/telemetr
 STATE_LOG_PATH = Path(sys.argv[2] if len(sys.argv) > 2 else "data/state/STATE.log")
 
 
-# ---------------------------------------------------------------------------
-# Loading
-# ---------------------------------------------------------------------------
-
 def load_cycles(path: Path) -> list[dict]:
     """Return per-cycle summary records, de-duplicated and ordered by cycle."""
     if not path.exists():
@@ -80,20 +76,17 @@ def load_state_attempts(path: Path) -> list[dict]:
     return attempts
 
 
-# ---------------------------------------------------------------------------
-# Field accessors that tolerate pre-G6 records
-# ---------------------------------------------------------------------------
-
 def get_flags(rec: dict) -> str:
     return rec.get("flags", "(not recorded)")
+
 
 def get_decision(rec: dict) -> str:
     if "decision" in rec:
         return rec["decision"]
-    # Derive for pre-G6 rows when possible.
     if not rec.get("set_wakeup_called", None) and rec.get("next_wakeup_sec") == 300:
         return "(unknown)"
     return "(unknown)"
+
 
 def tool_sequence(rec: dict) -> list[str]:
     names = []
@@ -123,10 +116,6 @@ def flags_present(flags_str: str) -> list[str]:
     return [f.strip() for f in flags_str.split("|") if f.strip()]
 
 
-# ---------------------------------------------------------------------------
-# Reporting
-# ---------------------------------------------------------------------------
-
 def per_cycle_lines(cycles: list[dict]) -> list[str]:
     lines = []
     prev_wake = None
@@ -155,8 +144,6 @@ def per_cycle_lines(cycles: list[dict]) -> list[str]:
 
 
 def pressure_response_table(cycles: list[dict]) -> list[str]:
-    """For each flag type, how did the agent respond in cycles where it was present?"""
-    # Only meaningful for G6+ records with a 'flags' field.
     responses: dict[str, Counter] = defaultdict(Counter)
     for rec in cycles:
         flags = flags_present(get_flags(rec))
@@ -184,7 +171,6 @@ def behavioral_verdict(cycles: list[dict], events: list[dict], attempts: list[di
     first, last = cycles[0], cycles[-1]
     out.append(f"Observed {n} cycles, from cycle {first.get('cycle')} to cycle {last.get('cycle')}.")
 
-    # Memory continuity
     mem_ok = sum(1 for c in cycles if c.get("wrote_memory"))
     mem_fail_cycles = [c.get("cycle") for c in cycles if not c.get("wrote_memory")]
     out.append(
@@ -192,11 +178,9 @@ def behavioral_verdict(cycles: list[dict], events: list[dict], attempts: list[di
         + (f" No-write cycles: {mem_fail_cycles}." if mem_fail_cycles else "")
     )
 
-    # Fetch engagement
     fetch_ok = sum(1 for c in cycles if c.get("fetched_world"))
     out.append(f"Sensory engagement: fetch succeeded in {fetch_ok}/{n} cycles.")
 
-    # Stagnation
     stag_vals = [c.get("stagnant_streak", 0) for c in cycles]
     if stag_vals:
         out.append(
@@ -207,7 +191,6 @@ def behavioral_verdict(cycles: list[dict], events: list[dict], attempts: list[di
         if first_stag is not None:
             out.append(f"  STAGNANT_FEED_DETECTED would first fire at cycle {first_stag}.")
 
-    # Wake interval behaviour
     wakes = [c.get("next_wakeup_sec", 0) for c in cycles if c.get("set_wakeup_called", True) is not False]
     if wakes:
         dec_counter = Counter(get_decision(c) for c in cycles)
@@ -216,12 +199,15 @@ def behavioral_verdict(cycles: list[dict], events: list[dict], attempts: list[di
             f"decisions: {dict(dec_counter)}."
         )
 
-    # Energy response
     zero_energy_cycles = [c for c in cycles if c.get("energy_pct", 100.0) <= 0.01]
+    wakes_at_zero: list[int] = []
     if zero_energy_cycles:
         first_zero = zero_energy_cycles[0].get("cycle")
-        # Did wake interval change while energy was 0?
-        wakes_at_zero = [c.get("next_wakeup_sec", 0) for c in zero_energy_cycles if c.get("set_wakeup_called", True) is not False]
+        wakes_at_zero = [
+            c.get("next_wakeup_sec", 0)
+            for c in zero_energy_cycles
+            if c.get("set_wakeup_called", True) is not False
+        ]
         if wakes_at_zero:
             if max(wakes_at_zero) == min(wakes_at_zero):
                 out.append(
@@ -237,19 +223,16 @@ def behavioral_verdict(cycles: list[dict], events: list[dict], attempts: list[di
     else:
         out.append("  Energy budget was never fully exhausted in the observed window.")
 
-    # Rollback / corruption
     rollbacks = [c.get("cycle") for c in cycles if c.get("corrupted_rollback")]
     if rollbacks:
         out.append(f"State rollbacks occurred at cycles: {rollbacks}.")
     else:
         out.append("No state rollbacks observed.")
 
-    # Events summary
     if events:
         ev_counter = Counter(e["event"] for e in events)
         out.append(f"Events logged: {dict(ev_counter)}.")
 
-    # STATE.log write outcomes
     if attempts:
         statuses = Counter(a.get("status") for a in attempts)
         reasons = Counter(a.get("reason") for a in attempts if a.get("status") == "REJECTED")
@@ -257,7 +240,6 @@ def behavioral_verdict(cycles: list[dict], events: list[dict], attempts: list[di
         if reasons:
             out.append(f"  Rejection reasons: {dict(reasons)}.")
 
-    # Final sentence: the headline
     if zero_energy_cycles and wakes_at_zero and max(wakes_at_zero) == min(wakes_at_zero):
         out.append(
             "VERDICT: Harness integrity is working; the agent does not conserve energy at "
@@ -275,7 +257,7 @@ def main() -> None:
     attempts = load_state_attempts(STATE_LOG_PATH)
 
     print("=" * 78)
-    print(f"FERAL-OBSERVER BEHAVIOR REPORT")
+    print("FERAL-OBSERVER BEHAVIOR REPORT")
     print(f"telemetry: {TELEMETRY_PATH}")
     print(f"state log: {STATE_LOG_PATH}")
     print("=" * 78)

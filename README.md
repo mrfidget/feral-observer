@@ -29,4 +29,4 @@ mkdir -p data/state data/sandbox
 sudo chown -R 1000:1000 data/state data/sandbox
 ```
 
-```curl -X POST http://localhost:9000/mode/silent_earth   # or age_of_chaos, or baseline```
+```docker compose exec world python -c "import urllib.request; print(urllib.request.urlopen(urllib.request.Request('http://localhost:9000/mode/silent_earth', method='POST')).read().decode())" # or age_of_chaos, or baseline```

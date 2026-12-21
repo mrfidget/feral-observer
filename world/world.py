@@ -74,11 +74,15 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def do_GET(self):
-        code, body = _body_for(self.path)
+        # Strip any query string so /status?foo=1 still resolves to /status.
+        path = self.path.split("?", 1)[0]
+        code, body = _body_for(path)
         self._send_json(code, body)
 
     def do_POST(self):
         global CURRENT_MODE
+        # HTTPServer is single-threaded, so this mutation cannot race with
+        # do_GET. If switching to ThreadingHTTPServer, add a lock here.
         if self.path.startswith("/mode/"):
             new_mode = self.path.split("/mode/", 1)[1].strip()
             if new_mode in VALID_MODES:
