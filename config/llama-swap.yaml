@@ -13,7 +13,7 @@ models:
   "qwen-3.5-4b":
     cmd: >
       /app/llama-server
-      --model /models/Qwen3.5-4B-Q4_K_M.gguf
+      --model /models/Qwen3-4B-Instruct-2507.Q4_K_M.gguf
       --port 8082
       --ctx-size 4096
       --threads 4
