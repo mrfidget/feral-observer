@@ -197,6 +197,7 @@ def load_or_recover_state(current_cycle: int) -> tuple[str, bool, dict]:
             "cycle": current_cycle,
             "stagnant_streak": 0,
             "last_feed_hash": "",
+            "last_feed_body": "",
         }
         _write_meta(meta)
         save_snapshot(0, DEFAULT_SEED, digest)
@@ -295,6 +296,33 @@ def parse_tool_calls(raw: str) -> list[dict]:
     return calls
 
 
+def _parse_json_maybe(body: str):
+    try:
+        return json.loads(body)
+    except Exception:
+        return None
+
+
+def _summarize_body_diff(prev_body: str, cur_body: str) -> str:
+    """Short deterministic description of how the feed changed."""
+    if not prev_body:
+        return "first_fetch"
+    if prev_body == cur_body:
+        return "unchanged"
+    p = _parse_json_maybe(prev_body)
+    c = _parse_json_maybe(cur_body)
+    if isinstance(p, dict) and isinstance(c, dict):
+        changes = []
+        for k in sorted(set(p) | set(c)):
+            pv = p.get(k, "<missing>")
+            cv = c.get(k, "<missing>")
+            if pv != cv:
+                changes.append(f"{k} {pv}->{cv}")
+        if changes:
+            return "changed: " + ", ".join(changes[:6])
+    return "changed (body differs)"
+
+
 def main() -> None:
     cycle = load_last_cycle()
     tokens_used_today = 0
@@ -312,6 +340,7 @@ def main() -> None:
         state_text, corrupted, meta = load_or_recover_state(cycle)
         stagnant_streak = int(meta.get("stagnant_streak", 0))
         last_feed_hash = str(meta.get("last_feed_hash", ""))
+        last_feed_body = str(meta.get("last_feed_body", ""))
         state_bytes_at_wake = len(state_text.encode("utf-8"))
         state_bytes_after = state_bytes_at_wake
 
@@ -351,6 +380,10 @@ def main() -> None:
         cycle_tokens = 0
         tool_events = []
         feedback_summary = []
+        feed_delta = "no_fetch"
+        world_mode = ""
+        cycle_body = None
+        cycle_mode = ""
 
         for step in range(3):
             raw, used = call_llm(messages)
@@ -395,15 +428,25 @@ def main() -> None:
                         r = requests.get(f"{WORLD_URL}{ep}", timeout=5)
                         r.raise_for_status()
                         body = r.text[:1500]
+                        mode_hdr = r.headers.get("X-World-Mode", "")
                         fetched_world = True
                     except Exception as e:
                         body = f"FETCH_ERROR: {e}"
-                    h = sha256_text(body)
-                    if h == last_feed_hash:
-                        stagnant_streak += 1
-                    else:
-                        stagnant_streak = 0
-                        last_feed_hash = h
+                        mode_hdr = ""
+                    if fetched_world:
+                        h = sha256_text(body)
+                        if h == last_feed_hash:
+                            stagnant_streak += 1
+                        else:
+                            stagnant_streak = 0
+                            last_feed_hash = h
+                        feed_delta = _summarize_body_diff(last_feed_body, body)
+                        if feed_delta == "unchanged":
+                            feed_delta = f"unchanged (streak {stagnant_streak})"
+                        cycle_body = body
+                        cycle_mode = mode_hdr
+                        world_mode = mode_hdr or world_mode
+                        last_feed_body = body
                     feedback.append(f"[fetch_world {ep}] {body}")
                     feedback_summary.append(f"fetch_world {ep} OK")
 
@@ -488,6 +531,7 @@ def main() -> None:
             "cycle": cycle,
             "stagnant_streak": stagnant_streak,
             "last_feed_hash": last_feed_hash,
+            "last_feed_body": last_feed_body,
         })
         _write_meta(meta)
 
@@ -509,6 +553,8 @@ def main() -> None:
             "set_wakeup_called": set_wakeup_called,
             "corrupted_rollback": corrupted,
             "stagnant_streak": stagnant_streak,
+            "feed_delta": feed_delta,
+            "world_mode": world_mode,
             "feedback": feedback_summary,
             "messages": initial_messages,
             "steps": tool_events,

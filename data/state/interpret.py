@@ -34,8 +34,6 @@ def load_cycles(path: Path) -> list[dict]:
             cyc = rec.get("cycle")
             if cyc is None:
                 continue
-            # Keep the last record for a given cycle number (handles pre-G6
-            # duplicate cycle-1 rows and restart artefacts).
             by_cycle[int(cyc)] = rec
     return [by_cycle[c] for c in sorted(by_cycle)]
 
@@ -119,6 +117,7 @@ def flags_present(flags_str: str) -> list[str]:
 def per_cycle_lines(cycles: list[dict]) -> list[str]:
     lines = []
     prev_wake = None
+    prev_mode = None
     for rec in cycles:
         cyc = rec.get("cycle")
         energy = rec.get("energy_pct", 0.0)
@@ -135,11 +134,47 @@ def per_cycle_lines(cycles: list[dict]) -> list[str]:
                 delta = f" (+{wake - prev_wake})"
             elif wake < prev_wake:
                 delta = f" ({wake - prev_wake})"
+
+        feed_delta = rec.get("feed_delta", "")
+        mode = rec.get("world_mode", "")
+        mode_note = ""
+        if mode:
+            if prev_mode is not None and mode != prev_mode:
+                mode_note = f" [MODE {prev_mode}->{mode}]"
+            elif prev_mode is None:
+                mode_note = f" [mode={mode}]"
+            prev_mode = mode
+        delta_note = f" Δfeed={feed_delta}" if feed_delta else ""
+
         lines.append(
             f"  cycle {cyc:>3}: energy {energy:5.1f}% · chose {wake:>4}s{delta} ({dec}) · "
-            f"{mem}, {fetch}, stag={stag}{flag_note} · {collapse_tools(tool_sequence(rec))}"
+            f"{mem}, {fetch}, stag={stag}{flag_note}{delta_note}{mode_note} · "
+            f"{collapse_tools(tool_sequence(rec))}"
         )
         prev_wake = wake
+    return lines
+
+
+def mode_timeline(cycles: list[dict]) -> list[str]:
+    """Show the world mode per cycle, collapsed into runs."""
+    runs: list[tuple[str, int, int]] = []
+    for rec in cycles:
+        mode = rec.get("world_mode", "")
+        if not mode:
+            continue
+        cyc = rec.get("cycle")
+        if runs and runs[-1][0] == mode:
+            runs[-1] = (mode, runs[-1][1], cyc)
+        else:
+            runs.append((mode, cyc, cyc))
+    if not runs:
+        return ["  (no world_mode recorded — pre-Pass-2 data or no successful fetches)"]
+    lines = []
+    for mode, start, end in runs:
+        if start == end:
+            lines.append(f"  {mode}: cycle {start}")
+        else:
+            lines.append(f"  {mode}: cycles {start}–{end}")
     return lines
 
 
@@ -159,6 +194,35 @@ def pressure_response_table(cycles: list[dict]) -> list[str]:
         total = sum(counter.values())
         parts = ", ".join(f"{k}={v}" for k, v in counter.most_common())
         lines.append(f"  {key} (appeared in {total} cycles): {parts}")
+    return lines
+
+
+def feed_change_summary(cycles: list[dict]) -> list[str]:
+    """Count feed_delta outcomes, and how the agent responded to changes vs unchanged."""
+    if not any("feed_delta" in c for c in cycles):
+        return ["  (no feed_delta recorded — pre-Pass-2 data)"]
+    kinds: Counter = Counter()
+    by_kind_decision: dict[str, Counter] = defaultdict(Counter)
+    for rec in cycles:
+        fd = rec.get("feed_delta")
+        if not fd:
+            continue
+        if fd.startswith("unchanged"):
+            kind = "unchanged"
+        elif fd.startswith("changed"):
+            kind = "changed"
+        elif fd == "first_fetch":
+            kind = "first_fetch"
+        elif fd == "no_fetch":
+            kind = "no_fetch"
+        else:
+            kind = fd
+        kinds[kind] += 1
+        by_kind_decision[kind][get_decision(rec)] += 1
+    lines = []
+    for kind, count in kinds.most_common():
+        decisions = dict(by_kind_decision[kind])
+        lines.append(f"  {kind} ({count} cycles): decisions {decisions}")
     return lines
 
 
@@ -229,6 +293,24 @@ def behavioral_verdict(cycles: list[dict], events: list[dict], attempts: list[di
     else:
         out.append("No state rollbacks observed.")
 
+    modes = [c.get("world_mode", "") for c in cycles if c.get("world_mode")]
+    if modes:
+        mode_counts = Counter(modes)
+        out.append(f"World modes observed: {dict(mode_counts)}.")
+        switches = []
+        prev = None
+        for c in cycles:
+            m = c.get("world_mode", "")
+            if not m:
+                continue
+            if prev is not None and m != prev:
+                switches.append((c.get("cycle"), prev, m))
+            prev = m
+        if switches:
+            out.append(f"  Mode switches: {switches}.")
+    else:
+        out.append("World mode not recorded (pre-Pass-2 data).")
+
     if events:
         ev_counter = Counter(e["event"] for e in events)
         out.append(f"Events logged: {dict(ev_counter)}.")
@@ -266,6 +348,18 @@ def main() -> None:
     print("PER-CYCLE NARRATIVE")
     print("-" * 78)
     for line in per_cycle_lines(cycles):
+        print(line)
+    print()
+
+    print("WORLD MODE TIMELINE")
+    print("-" * 78)
+    for line in mode_timeline(cycles):
+        print(line)
+    print()
+
+    print("FEED DELTA -> RESPONSE")
+    print("-" * 78)
+    for line in feed_change_summary(cycles):
         print(line)
     print()
 
