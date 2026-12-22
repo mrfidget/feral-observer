@@ -48,7 +48,7 @@ services:
       - STATE_MIN_BYTES=100
       - STATE_MAX_BYTES=16384
       - SNAPSHOT_KEEP=5
-      - REQUIRE_WORLD_FETCH_AFTER_CYCLE_1=true
+      - REQUIRE_WORLD_FETCH=true
     volumes:
       - ./data/state:/workspace/state
       - ./data/sandbox:/workspace/sandbox

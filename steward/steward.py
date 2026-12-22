@@ -2,7 +2,6 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,8 +21,8 @@ STATE_MIN_BYTES = int(os.getenv("STATE_MIN_BYTES", "100"))
 STATE_MAX_BYTES = int(os.getenv("STATE_MAX_BYTES", "16384"))
 SNAPSHOT_KEEP = int(os.getenv("SNAPSHOT_KEEP", "5"))
 LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.15"))
-REQUIRE_WORLD_FETCH_AFTER_CYCLE_1 = (
-    os.getenv("REQUIRE_WORLD_FETCH_AFTER_CYCLE_1", "true").lower() == "true"
+REQUIRE_WORLD_FETCH = (
+    os.getenv("REQUIRE_WORLD_FETCH", "true").lower() == "true"
 )
 
 REQUIRED_HEADERS = ["## Current State", "## Anomalies", "## Next Wake Rationale"]
@@ -64,10 +63,9 @@ In '## Next Wake Rationale', state the chosen interval in seconds and one senten
 Available tools (respond ONLY with valid JSON array of tool calls, or a single JSON object):
 1. {"tool": "fetch_world", "args": {"endpoint": "/status"}}
    The endpoint must be exactly one of: /status, /weather, /news, /rf (pass exactly one path, not a list).
-2. {"tool": "bash", "args": {"command": "<safe command run inside /workspace/sandbox>"}}
-3. {"tool": "write_memory", "args": {"content": "<full STATE.md markdown>"}}
+2. {"tool": "write_memory", "args": {"content": "<full STATE.md markdown>"}}
    write_memory REPLACES the entire STATE.md. Emit exactly one '## Current State', one '## Anomalies', and one '## Next Wake Rationale' section. Do NOT include the previous STATE.md content unless you are intentionally keeping specific lines, and never emit duplicate headers.
-4. {"tool": "set_next_wakeup", "args": {"seconds": 300}}
+3. {"tool": "set_next_wakeup", "args": {"seconds": 300}}
    seconds must be an integer between 60 and 3600.
 """
 
@@ -137,9 +135,6 @@ def load_last_cycle() -> int:
     except Exception:
         pass
 
-    # Trust the meta cycle when it is present; only scan the logs as a fallback
-    # (e.g. meta missing or zero). This avoids reading entire log files on
-    # every startup once the daemon has run for a long time.
     if max_cycle > 0:
         return max_cycle
 
@@ -300,27 +295,6 @@ def parse_tool_calls(raw: str) -> list[dict]:
     return calls
 
 
-def run_bash(command: str) -> str:
-    # NOTE: this is deliberately NOT a jail. `shell=True` with cwd=SANDBOX_DIR
-    # confines the working directory but the model can still read files outside
-    # it (e.g. /app/steward.py). Writes are confined by the non-root UID and
-    # read-only rootfs enforced in docker-compose.yml. A true jail would require
-    # a chroot/namespace or a separate runner container, which is out of scope.
-    try:
-        proc = subprocess.run(
-            command,
-            shell=True,
-            cwd=SANDBOX_DIR,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        out = (proc.stdout + proc.stderr).strip()
-        return out[:2000] if out else "(no output)"
-    except Exception as e:
-        return f"BASH_ERROR: {e}"
-
-
 def main() -> None:
     cycle = load_last_cycle()
     tokens_used_today = 0
@@ -367,6 +341,7 @@ def main() -> None:
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},
         ]
+        initial_messages = [dict(m) for m in messages]
 
         next_wakeup = 300
         wrote_memory = False
@@ -418,6 +393,7 @@ def main() -> None:
                         continue
                     try:
                         r = requests.get(f"{WORLD_URL}{ep}", timeout=5)
+                        r.raise_for_status()
                         body = r.text[:1500]
                         fetched_world = True
                     except Exception as e:
@@ -431,11 +407,6 @@ def main() -> None:
                     feedback.append(f"[fetch_world {ep}] {body}")
                     feedback_summary.append(f"fetch_world {ep} OK")
 
-                elif tool == "bash":
-                    cmd = str(args.get("command", ""))
-                    feedback.append(f"[bash] {run_bash(cmd)}")
-                    feedback_summary.append("bash")
-
                 elif tool == "write_memory":
                     content = str(args.get("content", ""))
                     digest = sha256_text(content)
@@ -443,12 +414,7 @@ def main() -> None:
 
                     if ok and digest == get_seed_hash():
                         ok, reason = False, "WRITE_REJECTED: unchanged_seed_echo"
-                    elif (
-                        ok
-                        and REQUIRE_WORLD_FETCH_AFTER_CYCLE_1
-                        and cycle > 1
-                        and not fetched_world
-                    ):
+                    elif ok and REQUIRE_WORLD_FETCH and not fetched_world:
                         ok, reason = False, "WRITE_REJECTED: world_fetch_required_before_memory_write"
 
                     if ok:
@@ -544,6 +510,7 @@ def main() -> None:
             "corrupted_rollback": corrupted,
             "stagnant_streak": stagnant_streak,
             "feedback": feedback_summary,
+            "messages": initial_messages,
             "steps": tool_events,
         })
 
