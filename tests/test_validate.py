@@ -442,10 +442,12 @@ def test_real_newlines_accepted():
 
 
 def test_escaped_newlines_detected_before_header_check():
-    # A document that is otherwise header-complete but uses literal \n
-    # should get the specific reason, not missing_required_header.
+    # A document that is otherwise header-complete and large enough to pass the
+    # size check, but uses literal \n sequences instead of real newlines.
     content = (
-        "## Current State\\nx\\n\\n## Anomalies\\nx\\n\\n## Next Wake Rationale\\nx\\n"
+        "## Current State\\n" + ("x" * 60) + "\\n\\n"
+        "## Anomalies\\n" + ("x" * 60) + "\\n\\n"
+        "## Next Wake Rationale\\n" + ("x" * 60) + "\\n"
     )
     ok, reason = steward.validate_state(content)
     assert ok is False

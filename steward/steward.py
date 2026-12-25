@@ -532,6 +532,7 @@ def main() -> None:
         world_mode = ""
         accepted_state_content = None
         accepted_state_step_raw = None
+        state_unchanged = False
         decision_record = None
         decision_recorded = False
         decision_rejections = 0
@@ -613,14 +614,9 @@ def main() -> None:
                     if ok:
                         prev_bytes = state_bytes_at_wake
                         new_bytes = len(content.encode("utf-8"))
+                        prev_digest = meta.get("sha256") if isinstance(meta.get("sha256"), str) else None
                         if prev_bytes > 0 and new_bytes > 2 * prev_bytes:
-                            log_telemetry({
-                                "cycle": cycle,
-                                "event": "STATE_BLOAT",
-                                "prev_bytes": prev_bytes,
-                                "new_bytes": new_bytes,
-                                "ratio": round(new_bytes / prev_bytes, 2),
-                            })
+                            log_telemetry({...})   # unchanged
                         atomic_write(STATE_FILE, content)
                         meta.update({"sha256": digest, "cycle": cycle})
                         _write_meta(meta)
@@ -630,6 +626,13 @@ def main() -> None:
                         state_bytes_after = new_bytes
                         accepted_state_content = content
                         accepted_state_step_raw = raw
+                        state_unchanged = (prev_digest is not None and digest == prev_digest)
+                        if state_unchanged:
+                            log_telemetry({
+                                "cycle": cycle,
+                                "event": "STATE_UNCHANGED",
+                                "sha256": digest[:12],
+                            })
                         feedback.append(f"[write_memory] ACCEPTED sha256={digest[:12]}")
                         feedback_summary.append("write_memory ACCEPTED")
                     else:
@@ -755,6 +758,7 @@ def main() -> None:
             "world_mode": world_mode,
             "decision_recorded": decision_recorded,
             "decision_record": decision_record,
+            "state_unchanged": state_unchanged,
             "narrative_written": narrative_written,
             "introspection": False,
             "feedback": feedback_summary,

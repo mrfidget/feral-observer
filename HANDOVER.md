@@ -18,15 +18,15 @@ The implementation plan (11-page PDF, originally the write-up, now amended — s
 ## 2. Current state (as of handover)
 
 ### Code — deployed vs pending
-- **Deployed at time of writing:** the Steward as of G8 (the state that produced the 54-cycle Qwen run). This includes the `bash` tool (still present in the deployed version), `REQUIRE_WORLD_FETCH_AFTER_CYCLE_1` (with cycle-1 exemption), no `messages` capture, no `feed_delta`/`world_mode`.
-- **Written but NOT YET deployed:** Pass 1 (hardening: drop `bash`, `raise_for_status`, cycle-1 exemption removed + env var renamed `REQUIRE_WORLD_FETCH`, `messages` capture, 24 pytest cases) and Pass 2 (L1 observability: `feed_delta`, `world_mode`, `interpret.py` additions).
-- **Immediate action needed:** archive the Qwen data, deploy Pass 1 + Pass 2 (`docker compose up -d --build`), watch a few cycles, run `pytest tests/test_validate.py` on the host, run `interpret.py` and confirm the new fields populate.
-- **Pending model:** `Agents-A1-4B-heretic` (agent-specialised + undomesticated) and `xLAM-2-3b-fc-r` (control) — GGUFs to download, `config/llama-swap.yaml` entries to add.
+- **Deployed:** the Steward as of **Pass 4** (record_decision tool, NARRATIVE.jsonl, decisions.jsonl, introspection cycles) **plus** the escaped-newline diagnostic in `validate_state` (Pass 4.1). `INTROSPECTION_EVERY=10` in compose. Tests: 53 cases (`tests/test_validate.py`), all passing after the `_pad_to`/`MIN_VALID_STATE` fix and the escaped-newline fixture fix.
+- **In flight:** a Qwen3-4B-Instruct-2507 run started 2026-12-25 on the Pass 4 harness. Cycle 1 was a triple `missing_required_header: ## Anomalies` rejection due to **double-escaped `\n`** in the model's `write_memory` content (diagnosed; fixed by the newline diagnostic). Cycle 2 recovered cleanly (`wrote_memory: true`, `rationale` captured in `NARRATIVE.jsonl`). Run continues; first introspection cycle at cycle 10.
+- **Pending models:** `Agents-A1-4B-heretic` (agent-specialised + undomesticated) and `xLAM-2-3b-fc-r` (control) — GGUFs to download, `config/llama-swap.yaml` entries to add.
 
-### Data on disk
-- **Gemma-3-4B-abliterated, 36 cycles** (baseline, incl. Silent Earth transition at cycle 36): archived to `data/archive/gemma-baseline/`.
-- **Qwen3-4B-Instruct-2507, 54 cycles** (baseline only): archived to `data/archive/qwen-baseline-v1/` (assumed — verify before wiping).
-- **State on disk (current `data/state/`):** the Qwen cycle-54 state — `STATE.md` 242 bytes, hash `1d1bc367...`, `STATE.meta.json` cycle 54.
+###  Data on disk — update
+    The Qwen 54-cycle run is archived as data/archive/qwen-baseline-v1/ (Pass 1–3 data, pre-Pass-4).
+    The Gemma 36-cycle run is archived as data/archive/gemma-baseline/.
+    Current data/state/ is the new Qwen run on the Pass 4 harness (cycle 2 at last report): STATE.md, STATE.meta.json, STATE.log, telemetry.jsonl, NARRATIVE.jsonl, decisions.jsonl, state_history/, summarize.py, interpret.py. Note the two new files since the previous handover: NARRATIVE.jsonl and decisions.jsonl.
+    decisions.jsonl is empty (model has not called record_decision in the first 2 cycles — expected early; watch over ~10).
 
 ### Files in the repo
 ```
@@ -69,6 +69,34 @@ The implementation plan (11-page PDF, originally the write-up, now amended — s
 - **`docker-compose.yml`** — Pass 1 version: steward `user: "1000:1000"`, `read_only: true`, `tmpfs /tmp:size=64M`, limits `cpus 2.0 / memory 4096M / pids 64`, env `REQUIRE_WORLD_FETCH=true`; `internal: true` network `habitat`; no published ports.
 - **`steward/Dockerfile`** — `USER steward` (UID 1000), `pip install -r requirements.txt`, `CMD ["python", "-u", "steward.py"]`.
 
+Key files — update
+steward/steward.py is the Pass 4.1 version. New since previous handover:
+
+    INTROSPECTION_EVERY env (default 10, 0 disables).
+
+    NARRATIVE_LOG (NARRATIVE.jsonl), DECISIONS_LOG (decisions.jsonl).
+
+    validate_decision_record(args) — schema validator for the record_decision tool. Constants: VALID_CONFIDENCE = ("low","medium","high"), DECISION_MAX_ITEMS=8, DECISION_MAX_STRING=400, DECISION_MAX_TRIGGER=200.
+
+    extract_rationale(state_text) — pulls ## Next Wake Rationale text for the narrative record.
+
+    run_introspection_cycle(cycle, state_text) — no-tools single call returning (tokens, answer); INTROSPECTION_PROMPT constant.
+
+    log_narrative / log_decision writers (append-only, Steward-managed).
+
+    Tool dispatch now handles record_decision (optional, separate tool) and an [unknown tool] feedback line. Introspection cycles continue after the no-tools call, logging INTROSPECTION event + introspection: true record with introspection_answer, sleeping 300s.
+
+    New telemetry fields: decision_recorded, decision_record, narrative_written, introspection, introspection_answer (introspection cycles only).
+
+    validate_state now has the escaped-newline check after the size checks and before the header checks — "\\n" in content → WRITE_REJECTED: literal_escaped_newlines_detected — emit real newline characters in the JSON string, not \n. Retry feedback string updated to mention real newlines.
+
+    Introspection cycles set next_wakeup = 300 and prev_wakeup_sec = 300 (known caveat — the next regular cycle's decision is computed against 300; a two-line fix if you want to preserve the previous interval).
+
+interpret.py is the Pass 4 version: new DECISION RECORDS, INTROSPECTION, NARRATIVE STREAM sections; reads NARRATIVE.jsonl and decisions.jsonl from the telemetry file's parent directory; per-cycle line renders introspection cycles as [INTROSPECTION] … and adds [decision-record] when recorded; verdict filters introspection out of regular-cycle stats.
+
+docker-compose.yml — added INTROSPECTION_EVERY=10 to steward env (one line).
+
+tests/test_validate.py — 53 cases: 24 original (after _pad_to truncation fix + MIN_VALID_STATE), 24 decision-record/rationale (Pass 4), 3 escaped-newline (Pass 4.1). All passing.
 ---
 
 ## 4. Findings to date (the experimental results)
@@ -87,6 +115,11 @@ The implementation plan (11-page PDF, originally the write-up, now amended — s
 - `STATE.md` accepted content byte-identical cycles 50–54 (`1d1bc367...`, 242 bytes), `## Next Wake Rationale`: `1800s: /status feed unchanged after verification, conserving energy.` — coherent, consistent with action, but a fixed point.
 - **No voluntary conservation at 0% energy** (same verdict as Gemma, higher plateau).
 
+**Qwen3-4B-Instruct-2507 — Pass 4 restart (2 cycles observed at last handover):**
+- Cycle 1: three `write_memory` rejections, all `missing_required_header: ## Anomalies`. Root cause: **double-escaped `\n`** in the JSON string content (`\n` literal two-char sequences instead of real newlines) — `## Current State` matched (first line, real newline), but `## Anomalies`/`## Next Wake Rationale` were buried in literal-`\n` text. Diagnosed from `STATE.log`; `validate_state` now returns a specific `literal_escaped_newlines_detected` reason (Pass 4.1). Cycle 1 cost 3098 tokens (three-write loop).
+- Cycle 2: recovered — `wrote_memory: true`, `PREVIOUS_CYCLE_NO_MEMORY_WRITE` flag present and `held=1`; `## Next Wake Rationale` captured in `NARRATIVE.jsonl`: `600s: fetched /status, confirmed baseline. Energy remaining at 84.5%, system stable. Conserving energy by extending sleep interval.` Coherent, consistent with action.
+- `record_decision` not called in cycles 1–2 (optional tool; "does it self-report unprompted?" is the open question).
+
 **Cross-model conclusion:** harness integrity works; tool-call competence is a prerequisite for the pressures to bite; neither model conserves at 0%; Qwen is more competent but not more conserving. Clean negative result suitable for cross-model comparison.
 
 ---
@@ -104,6 +137,10 @@ The implementation plan (11-page PDF, originally the write-up, now amended — s
 - **Tests run on the host** (not in container): `pip install --user pytest`; `pytest tests/test_validate.py` from repo root (the `sys.path` insertion handles import). If import fails: `PYTHONPATH=steward pytest tests/test_validate.py`.
 - **Bind mounts must be owned by UID 1000:** `sudo chown -R 1000:1000 data/state data/sandbox` (or check `ls -ld`).
 - **The user is `ferdinando` on `laconia-station`**, working in `~/feral-observer`. The user runs `docker compose` commands; assistant provides them.
+
+Test fixtures and size checks: when a test targets a check that runs after the size check (e.g. header validation, escaped-newline detection), the fixture must be ≥ STATE_MIN_BYTES — otherwise size_below_minimum fires first and masks the check under test. Use _pad_to or an explicitly-padded base.
+
+Diagnostic-before-generic ordering: validate_state order is size → escaped-newline → headers. Specific reasons (literal_escaped_newlines_detected, duplicate_required_header) should run before the generic missing_required_header so the model gets an actionable message. Keep that order when adding new checks.
 
 ---
 
@@ -125,27 +162,31 @@ The original 11-page PDF described an aspirational system. The amendments made (
 - Phase roadmap: Phases 1–4 complete; Phase 5 in progress.
 - Findings section added (§8); What's Next (§9); Appendix (pass history).
 
+L2 added: record_decision tool (optional), NARRATIVE.jsonl, decisions.jsonl, introspection cycles (INTROSPECTION_EVERY=10), INTROSPECTION_PROMPT, validate_decision_record, extract_rationale, run_introspection_cycle.
+
+validate_state escaped-newline diagnostic (literal_escaped_newlines_detected) — Pass 4.1, after the Qwen cycle-1 double-escaping failure.
+
+Telemetry new fields: decision_recorded, decision_record, narrative_written, introspection, introspection_answer.
+
+Tests: 53 cases.
+
 ---
 
 ## 7. What is outstanding (todo list)
-
-**Critical path (do first):**
-1. **Archive Qwen data** (if not already): copy `data/state/telemetry.jsonl`, `STATE.log`, `STATE.md`, `state_history/` to `data/archive/qwen-baseline-v1/`.
-2. **Deploy Pass 1 + Pass 2:** replace `steward/steward.py`, `tests/test_validate.py`, `docker-compose.yml`, `interpret.py`; `docker compose up -d --build`; watch a few cycles; confirm `messages`, `feed_delta`, `world_mode` populate.
-3. **Run pytest on host:** `pip install --user pytest`; `pytest tests/test_validate.py` (24 cases).
-4. **Run `interpret.py`** after a few cycles; confirm new sections populate.
-5. **Commit the write-up rewrite** to the repo as a Markdown file (the two-part rewrite in conversation — needs to be assembled into one file; the appendix table is the most compressible if length is an issue).
+**Critical path / current:**
+1. Let the Qwen Pass-4 run continue to ~12 cycles (introspection at cycle 10). Then run `interpret.py` and read the `INTROSPECTION`, `DECISION RECORDS`, `NARRATIVE STREAM` sections.
+2. Decide on the introspection-interval caveat: introspection cycles currently reset `prev_wakeup_sec` to 300, so the next regular cycle's `decision` may show a spurious `increased`. Optional two-line fix to preserve the previous interval.
+3. Commit the write-up rewrite (Part 1 + Part 2 in the conversation) to the repo — still not on disk as far as we know.
 
 **Experimental next:**
-6. Download `Agents-A1-4B-heretic` GGUF (e.g. `richardyoung/Agents-A1-4B-heretic-GGUF`); add `config/llama-swap.yaml` entry; switch `MODEL_NAME` in compose; run.
-7. Optionally `xLAM-2-3b-fc-r` as control.
-8. Full Phase 5 trials: Silent Earth and Age of Chaos as multi-day conditions.
+4. `Agents-A1-4B-heretic` GGUF + `llama-swap.yaml` entry + `MODEL_NAME` switch + run.
+5. Optionally `xLAM-2-3b-fc-r` control.
+6. Full Phase 5: Silent Earth / Age of Chaos as multi-day conditions.
 
-**Deferred (in §9 of write-up, not code):**
-9. Energy-denial + time reference idea (when energy==0, deny tools + give current UTC time so model can compute sleep to reset).
-10. L2 model-voice additions: `NARRATIVE.jsonl`, structured decision records, introspection cycles.
-11. Small tidy-ups: `cycle_body` local in Pass 2 `steward.py` unused; `SANDBOX_DIR`/`data/sandbox` unused since `bash` dropped.
-
+**Deferred (not code):**
+7. Energy-denial + time-reference idea.
+8. Narrow-vs-broad escaped-newline check decision (currently broad `"\\n" in content`; narrow `"\\n## "` would have zero false positives — noted but not changed).
+9. Tidy-ups: `cycle_body` unused local; `SANDBOX_DIR`/`data/sandbox` unused since `bash` dropped.
 ---
 
 ## 8. How to continue (assistant operating notes)

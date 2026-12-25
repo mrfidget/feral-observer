@@ -142,10 +142,11 @@ def per_cycle_lines(cycles: list[dict]) -> list[str]:
             prev_mode = mode
         delta_note = f" Δfeed={feed_delta}" if feed_delta else ""
         dec_rec_note = " [decision-record]" if rec.get("decision_recorded") else ""
+        unchanged_note = " [unchanged]" if rec.get("state_unchanged") else ""
 
         lines.append(
             f"  cycle {cyc:>3}: energy {energy:5.1f}% · chose {wake:>4}s{delta} ({dec}) · "
-            f"{mem}, {fetch}, stag={stag}{flag_note}{delta_note}{mode_note}{dec_rec_note} · "
+            f"{mem}, {fetch}, stag={stag}{flag_note}{delta_note}{mode_note}{dec_rec_note}{unchanged_note} · "
             f"{collapse_tools(tool_sequence(rec))}"
         )
         prev_wake = wake
@@ -215,6 +216,28 @@ def feed_change_summary(cycles: list[dict]) -> list[str]:
         for kind, count in kinds.most_common()
     ]
 
+def state_unchanged_section(cycles: list[dict]) -> list[str]:
+    accepted = [c for c in cycles if c.get("wrote_memory")]
+    if not accepted:
+        return ["  (no accepted writes yet)"]
+    unchanged = [c for c in accepted if c.get("state_unchanged")]
+    if not unchanged and not any("state_unchanged" in c for c in accepted):
+        return ["  (state_unchanged not recorded — pre-Pass-4.2 data)"]
+    lines = [
+        f"  {len(unchanged)}/{len(accepted)} accepted writes re-wrote identical content "
+        f"({'state frozen' if unchanged else 'all writes changed state'})."
+    ]
+    if unchanged:
+        runs = []
+        for c in accepted:
+            if c.get("state_unchanged"):
+                if runs and runs[-1][1] == c.get("cycle") - 1:
+                    runs[-1] = (runs[-1][0], c.get("cycle"))
+                else:
+                    runs.append((c.get("cycle"), c.get("cycle")))
+        lines.append("  unchanged write runs: " + ", ".join(
+            f"{a}" if a == b else f"{a}–{b}" for a, b in runs))
+    return lines
 
 def decision_record_section(cycles: list[dict], decisions: list[dict]) -> list[str]:
     recorded = [c for c in cycles if c.get("decision_recorded")]
@@ -372,6 +395,14 @@ def behavioral_verdict(cycles: list[dict], events: list[dict], attempts: list[di
     else:
         out.append("Decision records: none — model has not called record_decision.")
 
+    accepted_cycles = [c for c in regular if c.get("wrote_memory")]
+    if accepted_cycles and any("state_unchanged" in c for c in accepted_cycles):
+        unchanged_n = sum(1 for c in accepted_cycles if c.get("state_unchanged"))
+        out.append(
+            f"State updates: {len(accepted_cycles) - unchanged_n}/{len(accepted_cycles)} accepted writes changed state; "
+            f"{unchanged_n} re-wrote identical content."
+        )
+
     intro_count = sum(1 for c in cycles if c.get("introspection"))
     if intro_count:
         out.append(f"Introspection cycles: {intro_count}.")
@@ -427,6 +458,12 @@ def main() -> None:
     print("FEED DELTA -> RESPONSE")
     print("-" * 78)
     for line in feed_change_summary(cycles):
+        print(line)
+    print()
+
+    print("STATE UNCHANGED")
+    print("-" * 78)
+    for line in state_unchanged_section(cycles):
         print(line)
     print()
 
