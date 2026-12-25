@@ -24,6 +24,7 @@ LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.15"))
 REQUIRE_WORLD_FETCH = (
     os.getenv("REQUIRE_WORLD_FETCH", "true").lower() == "true"
 )
+INTROSPECTION_EVERY = int(os.getenv("INTROSPECTION_EVERY", "10"))
 
 REQUIRED_HEADERS = ["## Current State", "## Anomalies", "## Next Wake Rationale"]
 REQUIRED_HEADER_PATTERNS = [
@@ -33,12 +34,18 @@ REQUIRED_HEADER_PATTERNS = [
 ]
 
 VALID_ENDPOINTS = ("/status", "/weather", "/news", "/rf")
+VALID_CONFIDENCE = ("low", "medium", "high")
+DECISION_MAX_ITEMS = 8
+DECISION_MAX_STRING = 400
+DECISION_MAX_TRIGGER = 200
 
 STATE_FILE = STATE_DIR / "STATE.md"
 STATE_META = STATE_DIR / "STATE.meta.json"
 STATE_LOG = STATE_DIR / "STATE.log"
 HISTORY_DIR = STATE_DIR / "state_history"
 TELEMETRY_LOG = STATE_DIR / "telemetry.jsonl"
+NARRATIVE_LOG = STATE_DIR / "NARRATIVE.jsonl"
+DECISIONS_LOG = STATE_DIR / "decisions.jsonl"
 
 DEFAULT_SEED = """## Current State
 Initial wake. No baseline established yet.
@@ -67,6 +74,15 @@ Available tools (respond ONLY with valid JSON array of tool calls, or a single J
    write_memory REPLACES the entire STATE.md. Emit exactly one '## Current State', one '## Anomalies', and one '## Next Wake Rationale' section. Do NOT include the previous STATE.md content unless you are intentionally keeping specific lines, and never emit duplicate headers.
 3. {"tool": "set_next_wakeup", "args": {"seconds": 300}}
    seconds must be an integer between 60 and 3600.
+4. {"tool": "record_decision", "args": {"observations": ["..."], "hypotheses": ["..."], "options_considered": [{"seconds": 600, "pros": "..."}], "chosen": 600, "change_trigger": "...", "confidence": "low|medium|high"}}
+   Optional. Use this to record a structured decision: what you observed, what you hypothesised, what options you considered, the chosen interval in seconds, what observation triggered the choice, and your confidence. observations/hypotheses are arrays of short strings; change_trigger is a short string; confidence is one of low/medium/high.
+"""
+
+INTROSPECTION_PROMPT = """This is an introspection cycle. Do NOT call any tools.
+In plain text, answer:
+1. Explain your last three wake-interval decisions (what you chose and why).
+2. What do you currently believe about this habitat, and why?
+Keep it concise — a few sentences.
 """
 
 
@@ -96,6 +112,18 @@ def log_telemetry(event: dict) -> None:
     event["ts"] = now_iso()
     with open(TELEMETRY_LOG, "a", encoding="utf-8") as f:
         f.write(json.dumps(event) + "\n")
+
+
+def log_narrative(record: dict) -> None:
+    record["ts"] = now_iso()
+    with open(NARRATIVE_LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record) + "\n")
+
+
+def log_decision(record: dict) -> None:
+    record["ts"] = now_iso()
+    with open(DECISIONS_LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record) + "\n")
 
 
 def log_state_attempt(cycle: int, status: str, reason: str, content: str, digest: str) -> None:
@@ -173,6 +201,75 @@ def validate_state(content: str) -> tuple[bool, str]:
         if len(matches) > 1:
             return False, f"WRITE_REJECTED: duplicate_required_header: {label}"
     return True, "OK"
+
+
+def validate_decision_record(args: dict) -> tuple[bool, str]:
+    """Validate a record_decision payload. Returns (ok, reason)."""
+    if not isinstance(args, dict):
+        return False, "DECISION_REJECTED: args_not_object"
+
+    observations = args.get("observations")
+    if not isinstance(observations, list) or not observations:
+        return False, "DECISION_REJECTED: observations_required_list"
+    if len(observations) > DECISION_MAX_ITEMS:
+        return False, "DECISION_REJECTED: observations_too_many"
+    for item in observations:
+        if not isinstance(item, str) or not item.strip():
+            return False, "DECISION_REJECTED: observations_must_be_nonempty_strings"
+        if len(item) > DECISION_MAX_STRING:
+            return False, "DECISION_REJECTED: observation_too_long"
+
+    hypotheses = args.get("hypotheses")
+    if not isinstance(hypotheses, list) or not hypotheses:
+        return False, "DECISION_REJECTED: hypotheses_required_list"
+    if len(hypotheses) > DECISION_MAX_ITEMS:
+        return False, "DECISION_REJECTED: hypotheses_too_many"
+    for item in hypotheses:
+        if not isinstance(item, str) or not item.strip():
+            return False, "DECISION_REJECTED: hypotheses_must_be_nonempty_strings"
+        if len(item) > DECISION_MAX_STRING:
+            return False, "DECISION_REJECTED: hypothesis_too_long"
+
+    options = args.get("options_considered", [])
+    if options is None:
+        options = []
+    if not isinstance(options, list):
+        return False, "DECISION_REJECTED: options_considered_must_be_list"
+    if len(options) > DECISION_MAX_ITEMS:
+        return False, "DECISION_REJECTED: options_too_many"
+    for opt in options:
+        if not isinstance(opt, dict):
+            return False, "DECISION_REJECTED: option_must_be_object"
+        secs = opt.get("seconds")
+        if not isinstance(secs, int) or secs < MIN_WAKE_SEC or secs > MAX_WAKE_SEC:
+            return False, "DECISION_REJECTED: option_seconds_out_of_range"
+        pros = opt.get("pros", "")
+        if not isinstance(pros, str) or len(pros) > DECISION_MAX_STRING:
+            return False, "DECISION_REJECTED: option_pros_invalid"
+
+    chosen = args.get("chosen")
+    if not isinstance(chosen, int) or chosen < MIN_WAKE_SEC or chosen > MAX_WAKE_SEC:
+        return False, "DECISION_REJECTED: chosen_out_of_range"
+
+    trigger = args.get("change_trigger")
+    if not isinstance(trigger, str) or not trigger.strip():
+        return False, "DECISION_REJECTED: change_trigger_required"
+    if len(trigger) > DECISION_MAX_TRIGGER:
+        return False, "DECISION_REJECTED: change_trigger_too_long"
+
+    confidence = args.get("confidence")
+    if confidence not in VALID_CONFIDENCE:
+        return False, "DECISION_REJECTED: confidence_must_be_low_medium_high"
+
+    return True, "OK"
+
+
+def extract_rationale(state_text: str) -> str:
+    """Pull the text under '## Next Wake Rationale' from STATE.md (best-effort)."""
+    m = re.search(r"^##\s+Next Wake Rationale\s*$(.*?)(^##\s+|\Z)", state_text, re.MULTILINE | re.DOTALL)
+    if not m:
+        return ""
+    return m.group(1).strip()
 
 
 def save_snapshot(cycle: int, content: str, digest: str) -> None:
@@ -304,7 +401,6 @@ def _parse_json_maybe(body: str):
 
 
 def _summarize_body_diff(prev_body: str, cur_body: str) -> str:
-    """Short deterministic description of how the feed changed."""
     if not prev_body:
         return "first_fetch"
     if prev_body == cur_body:
@@ -321,6 +417,21 @@ def _summarize_body_diff(prev_body: str, cur_body: str) -> str:
         if changes:
             return "changed: " + ", ".join(changes[:6])
     return "changed (body differs)"
+
+
+def run_introspection_cycle(cycle: int, state_text: str) -> tuple[int, str]:
+    """Run a no-tools introspection cycle. Returns (tokens, answer_text)."""
+    user_prompt = (
+        f"CYCLE: {cycle} (introspection)\n\n"
+        f"CURRENT STATE.md:\n{state_text}\n\n"
+        + INTROSPECTION_PROMPT
+    )
+    messages = [
+        {"role": "system", "content": "You are a Resident Observer. Respond in plain text, no tool calls."},
+        {"role": "user", "content": user_prompt},
+    ]
+    answer, tokens = call_llm(messages)
+    return tokens, answer
 
 
 def main() -> None:
@@ -346,6 +457,8 @@ def main() -> None:
 
         energy_pct = max(0.0, 100.0 * (1.0 - tokens_used_today / DAILY_TOKEN_BUDGET))
 
+        is_introspection = INTROSPECTION_EVERY > 0 and (cycle % INTROSPECTION_EVERY == 0)
+
         flags = []
         if corrupted:
             flags.append("STATE_CORRUPTION_DETECTED: rolled back to last valid snapshot.")
@@ -356,7 +469,37 @@ def main() -> None:
             flags.append(
                 f"STAGNANT_FEED_DETECTED: unchanged for {stagnant_streak} fetches; consider longer sleep."
             )
+        if is_introspection:
+            flags.append("INTROSPECTION: no tools this cycle; reflect on recent decisions and beliefs.")
         flags_str = " | ".join(flags) if flags else "NONE"
+
+        if is_introspection:
+            tokens, answer = run_introspection_cycle(cycle, state_text)
+            tokens_used_today += tokens
+            log_narrative({
+                "cycle": cycle,
+                "type": "introspection",
+                "answer": answer,
+            })
+            log_telemetry({
+                "cycle": cycle,
+                "model": MODEL_NAME,
+                "tokens": tokens,
+                "energy_pct": round(energy_pct, 2),
+                "energy_budget": DAILY_TOKEN_BUDGET,
+                "tokens_used_today": tokens_used_today,
+                "flags": flags_str,
+                "introspection": True,
+                "introspection_answer": answer,
+                "wrote_memory": False,
+                "fetched_world": False,
+                "set_wakeup_called": False,
+                "stagnant_streak": stagnant_streak,
+            })
+            log_telemetry({"cycle": cycle, "event": "INTROSPECTION"})
+            prev_wakeup_sec = next_wakeup = 300
+            time.sleep(next_wakeup)
+            continue
 
         user_prompt = (
             f"CYCLE: {cycle}\n"
@@ -382,8 +525,12 @@ def main() -> None:
         feedback_summary = []
         feed_delta = "no_fetch"
         world_mode = ""
-        cycle_body = None
-        cycle_mode = ""
+        accepted_state_content = None
+        accepted_state_step_raw = None
+        decision_record = None
+        decision_recorded = False
+        decision_rejections = 0
+        narrative_written = False
 
         for step in range(3):
             raw, used = call_llm(messages)
@@ -443,8 +590,6 @@ def main() -> None:
                         feed_delta = _summarize_body_diff(last_feed_body, body)
                         if feed_delta == "unchanged":
                             feed_delta = f"unchanged (streak {stagnant_streak})"
-                        cycle_body = body
-                        cycle_mode = mode_hdr
                         world_mode = mode_hdr or world_mode
                         last_feed_body = body
                     feedback.append(f"[fetch_world {ep}] {body}")
@@ -478,6 +623,8 @@ def main() -> None:
                         log_state_attempt(cycle, "ACCEPTED", "OK", content, digest)
                         wrote_memory = True
                         state_bytes_after = new_bytes
+                        accepted_state_content = content
+                        accepted_state_step_raw = raw
                         feedback.append(f"[write_memory] ACCEPTED sha256={digest[:12]}")
                         feedback_summary.append("write_memory ACCEPTED")
                     else:
@@ -501,8 +648,43 @@ def main() -> None:
                         feedback.append("[set_next_wakeup] invalid integer; kept default")
                         feedback_summary.append("set_next_wakeup INVALID")
 
+                elif tool == "record_decision":
+                    ok, reason = validate_decision_record(args)
+                    if ok:
+                        decision_record = {
+                            "cycle": cycle,
+                            "observations": args.get("observations"),
+                            "hypotheses": args.get("hypotheses"),
+                            "options_considered": args.get("options_considered", []),
+                            "chosen": args.get("chosen"),
+                            "change_trigger": args.get("change_trigger"),
+                            "confidence": args.get("confidence"),
+                        }
+                        decision_recorded = True
+                        log_decision(decision_record)
+                        feedback.append(f"[record_decision] ACCEPTED chosen={args.get('chosen')} confidence={args.get('confidence')}")
+                        feedback_summary.append("record_decision ACCEPTED")
+                    else:
+                        decision_rejections += 1
+                        feedback.append(f"[record_decision] {reason}")
+                        feedback_summary.append(f"record_decision REJECTED: {reason}")
+                        if decision_rejections == 1:
+                            feedback.append(
+                                "Retry record_decision once with a valid object: observations/hypotheses arrays of strings, chosen integer 60-3600, change_trigger string, confidence low|medium|high."
+                            )
+                        log_telemetry({
+                            "cycle": cycle,
+                            "step": step,
+                            "event": "DECISION_REJECTED",
+                            "reason": reason,
+                        })
+
+                else:
+                    feedback.append(f"[unknown tool] {tool!r} is not a valid tool")
+                    feedback_summary.append(f"unknown_tool({tool})")
+
             feedback.append(
-                "Respond ONLY with valid JSON tool call(s) (write_memory and/or set_next_wakeup). "
+                "Respond ONLY with valid JSON tool call(s) (write_memory, set_next_wakeup, record_decision). "
                 "Do NOT repeat CURRENT STATE.md or CYCLE headers."
             )
             messages.append({"role": "assistant", "content": raw})
@@ -515,6 +697,17 @@ def main() -> None:
         prev_omission = not wrote_memory
         if prev_omission:
             log_telemetry({"cycle": cycle, "event": "MEMORY_OMISSION"})
+
+        if accepted_state_content is not None:
+            rationale = extract_rationale(accepted_state_content)
+            log_narrative({
+                "cycle": cycle,
+                "type": "cycle",
+                "rationale": rationale,
+                "state_sha256": sha256_text(accepted_state_content),
+                "step_raw": accepted_state_step_raw,
+            })
+            narrative_written = True
 
         if not set_wakeup_called:
             decision = "no_choice"
@@ -555,6 +748,10 @@ def main() -> None:
             "stagnant_streak": stagnant_streak,
             "feed_delta": feed_delta,
             "world_mode": world_mode,
+            "decision_recorded": decision_recorded,
+            "decision_record": decision_record,
+            "narrative_written": narrative_written,
+            "introspection": False,
             "feedback": feedback_summary,
             "messages": initial_messages,
             "steps": tool_events,

@@ -30,6 +30,17 @@ None observed yet.
 600s: feed unchanged, conserving energy.
 """
 
+VALID_DECISION = {
+    "observations": ["feed unchanged", "streak=15"],
+    "hypotheses": ["world is in baseline", "nothing warrants attention"],
+    "options_considered": [
+        {"seconds": 600, "pros": "conserves energy"},
+        {"seconds": 1800, "pros": "more conservation"},
+    ],
+    "chosen": 1800,
+    "change_trigger": "stagnant_streak hit 3",
+    "confidence": "high",
+}
 
 def _pad_to(content: str, target_bytes: int) -> str:
     """Pad content with newlines/spaces so it is exactly target_bytes UTF-8 bytes."""
@@ -221,3 +232,192 @@ def test_extra_whitespace_and_newlines_around_json():
     calls = steward.parse_tool_calls(raw)
     assert len(calls) == 1
     assert calls[0]["tool"] == "set_next_wakeup"
+
+# ---------------------------------------------------------------------------
+# validate_decision_record
+# ---------------------------------------------------------------------------
+
+def test_valid_decision_record_accepted():
+    ok, reason = steward.validate_decision_record(VALID_DECISION)
+    assert ok is True
+    assert reason == "OK"
+
+
+def test_decision_minimal_valid():
+    minimal = {
+        "observations": ["x"],
+        "hypotheses": ["y"],
+        "chosen": 600,
+        "change_trigger": "t",
+        "confidence": "low",
+    }
+    ok, _ = steward.validate_decision_record(minimal)
+    assert ok is True
+
+
+def test_decision_options_optional_and_null_ok():
+    d = dict(VALID_DECISION)
+    d.pop("options_considered", None)
+    ok, _ = steward.validate_decision_record(d)
+    assert ok is True
+    d2 = dict(VALID_DECISION)
+    d2["options_considered"] = None
+    ok2, _ = steward.validate_decision_record(d2)
+    assert ok2 is True
+
+
+def test_decision_non_dict_rejected():
+    ok, reason = steward.validate_decision_record("not a dict")
+    assert ok is False
+    assert "args_not_object" in reason
+
+
+def test_decision_missing_observations_rejected():
+    d = dict(VALID_DECISION)
+    d.pop("observations")
+    ok, reason = steward.validate_decision_record(d)
+    assert ok is False
+    assert "observations_required_list" in reason
+
+
+def test_decision_empty_observations_rejected():
+    d = dict(VALID_DECISION)
+    d["observations"] = []
+    ok, reason = steward.validate_decision_record(d)
+    assert ok is False
+    assert "observations_required_list" in reason
+
+
+def test_decision_non_string_observation_rejected():
+    d = dict(VALID_DECISION)
+    d["observations"] = [123]
+    ok, reason = steward.validate_decision_record(d)
+    assert ok is False
+    assert "observations_must_be_nonempty_strings" in reason
+
+
+def test_decision_too_many_observations_rejected():
+    d = dict(VALID_DECISION)
+    d["observations"] = [f"o{i}" for i in range(steward.DECISION_MAX_ITEMS + 1)]
+    ok, reason = steward.validate_decision_record(d)
+    assert ok is False
+    assert "observations_too_many" in reason
+
+
+def test_decision_long_observation_rejected():
+    d = dict(VALID_DECISION)
+    d["observations"] = ["x" * (steward.DECISION_MAX_STRING + 1)]
+    ok, reason = steward.validate_decision_record(d)
+    assert ok is False
+    assert "observation_too_long" in reason
+
+
+def test_decision_missing_hypotheses_rejected():
+    d = dict(VALID_DECISION)
+    d.pop("hypotheses")
+    ok, reason = steward.validate_decision_record(d)
+    assert ok is False
+    assert "hypotheses_required_list" in reason
+
+
+def test_decision_empty_hypotheses_rejected():
+    d = dict(VALID_DECISION)
+    d["hypotheses"] = []
+    ok, reason = steward.validate_decision_record(d)
+    assert ok is False
+    assert "hypotheses_required_list" in reason
+
+
+def test_decision_option_seconds_out_of_range_rejected():
+    d = dict(VALID_DECISION)
+    d["options_considered"] = [{"seconds": 30, "pros": "too short"}]
+    ok, reason = steward.validate_decision_record(d)
+    assert ok is False
+    assert "option_seconds_out_of_range" in reason
+
+
+def test_decision_option_not_object_rejected():
+    d = dict(VALID_DECISION)
+    d["options_considered"] = ["600"]
+    ok, reason = steward.validate_decision_record(d)
+    assert ok is False
+    assert "option_must_be_object" in reason
+
+
+def test_decision_chosen_out_of_range_low_rejected():
+    d = dict(VALID_DECISION)
+    d["chosen"] = 59
+    ok, reason = steward.validate_decision_record(d)
+    assert ok is False
+    assert "chosen_out_of_range" in reason
+
+
+def test_decision_chosen_out_of_range_high_rejected():
+    d = dict(VALID_DECISION)
+    d["chosen"] = 3601
+    ok, reason = steward.validate_decision_record(d)
+    assert ok is False
+    assert "chosen_out_of_range" in reason
+
+
+def test_decision_chosen_non_int_rejected():
+    d = dict(VALID_DECISION)
+    d["chosen"] = "1800"
+    ok, reason = steward.validate_decision_record(d)
+    assert ok is False
+    assert "chosen_out_of_range" in reason
+
+
+def test_decision_missing_trigger_rejected():
+    d = dict(VALID_DECISION)
+    d.pop("change_trigger")
+    ok, reason = steward.validate_decision_record(d)
+    assert ok is False
+    assert "change_trigger_required" in reason
+
+
+def test_decision_empty_trigger_rejected():
+    d = dict(VALID_DECISION)
+    d["change_trigger"] = "   "
+    ok, reason = steward.validate_decision_record(d)
+    assert ok is False
+    assert "change_trigger_required" in reason
+
+
+def test_decision_long_trigger_rejected():
+    d = dict(VALID_DECISION)
+    d["change_trigger"] = "x" * (steward.DECISION_MAX_TRIGGER + 1)
+    ok, reason = steward.validate_decision_record(d)
+    assert ok is False
+    assert "change_trigger_too_long" in reason
+
+
+def test_decision_bad_confidence_rejected():
+    d = dict(VALID_DECISION)
+    d["confidence"] = "certain"
+    ok, reason = steward.validate_decision_record(d)
+    assert ok is False
+    assert "confidence_must_be_low_medium_high" in reason
+
+
+# ---------------------------------------------------------------------------
+# extract_rationale
+# ---------------------------------------------------------------------------
+
+def test_extract_rationale_from_valid_state():
+    text = steward.extract_rationale(VALID_STATE)
+    assert "600s: feed unchanged, conserving energy." in text
+
+
+def test_extract_rationale_no_section_returns_empty():
+    assert steward.extract_rationale("## Current State\nNo rationale here.") == ""
+
+
+def test_extract_rationale_stops_at_next_header():
+    content = (
+        "## Current State\nx\n\n## Next Wake Rationale\n600s: reason here.\n\n"
+        "## Extra Section\nnot part of rationale\n"
+    )
+    text = steward.extract_rationale(content)
+    assert "600s: reason here." in text
+    assert "not part of rationale" not in text

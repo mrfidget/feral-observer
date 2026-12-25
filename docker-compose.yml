@@ -49,6 +49,7 @@ services:
       - STATE_MAX_BYTES=16384
       - SNAPSHOT_KEEP=5
       - REQUIRE_WORLD_FETCH=true
+      - INTROSPECTION_EVERY=10
     volumes:
       - ./data/state:/workspace/state
       - ./data/sandbox:/workspace/sandbox
