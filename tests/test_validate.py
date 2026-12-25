@@ -423,3 +423,31 @@ def test_extract_rationale_stops_at_next_header():
     text = steward.extract_rationale(content)
     assert "600s: reason here." in text
     assert "not part of rationale" not in text
+
+# ---------------------------------------------------------------------------
+# validate_state — literal escaped newlines diagnostic
+# ---------------------------------------------------------------------------
+
+def test_literal_escaped_newlines_rejected():
+    content = VALID_STATE.replace("\n", "\\n")
+    ok, reason = steward.validate_state(content)
+    assert ok is False
+    assert "literal_escaped_newlines_detected" in reason
+
+
+def test_real_newlines_accepted():
+    ok, reason = steward.validate_state(VALID_STATE)
+    assert ok is True
+    assert reason == "OK"
+
+
+def test_escaped_newlines_detected_before_header_check():
+    # A document that is otherwise header-complete but uses literal \n
+    # should get the specific reason, not missing_required_header.
+    content = (
+        "## Current State\\nx\\n\\n## Anomalies\\nx\\n\\n## Next Wake Rationale\\nx\\n"
+    )
+    ok, reason = steward.validate_state(content)
+    assert ok is False
+    assert "literal_escaped_newlines_detected" in reason
+    assert "missing_required_header" not in reason

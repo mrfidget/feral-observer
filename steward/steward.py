@@ -194,6 +194,11 @@ def validate_state(content: str) -> tuple[bool, str]:
         return False, f"WRITE_REJECTED: size_below_minimum ({size} < {STATE_MIN_BYTES})"
     if size > STATE_MAX_BYTES:
         return False, f"WRITE_REJECTED: size_above_maximum ({size} > {STATE_MAX_BYTES})"
+    if "\\n" in content:
+        return False, (
+            "WRITE_REJECTED: literal_escaped_newlines_detected — "
+            "emit real newline characters in the JSON string, not \\\\n"
+        )
     for label, pattern in zip(REQUIRED_HEADERS, REQUIRED_HEADER_PATTERNS):
         matches = pattern.findall(content)
         if not matches:
@@ -634,7 +639,7 @@ def main() -> None:
                         if not retried_write:
                             retried_write = True
                             feedback.append(
-                                "Retry write_memory once: emit a single complete STATE.md with exactly one '## Current State', one '## Anomalies', and one '## Next Wake Rationale' section."
+                                "Retry write_memory once: emit a single complete STATE.md with exactly one '## Current State', one '## Anomalies', and one '## Next Wake Rationale' section, using real newline characters (not \\n)."
                             )
 
                 elif tool == "set_next_wakeup":
