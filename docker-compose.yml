@@ -50,6 +50,7 @@ services:
       - SNAPSHOT_KEEP=5
       - REQUIRE_WORLD_FETCH=true
       - INTROSPECTION_EVERY=10
+      - MODE_SCHEDULE=1:baseline,60:silent_earth,120:age_of_chaos,180:baseline
     volumes:
       - ./data/state:/workspace/state
       - ./data/sandbox:/workspace/sandbox

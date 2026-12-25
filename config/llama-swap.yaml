@@ -29,3 +29,33 @@ models:
       --threads 4
       --jinja
     proxy: "http://127.0.0.1:8083"
+
+  "Agents-A1-4B-heretic":
+    cmd: >
+      /app/llama-server
+      --model /models/Agents-A1-4B-heretic-GGUF.guff
+      --port 8084
+      --ctx-size 4096
+      --threads 4
+      --jinja
+    proxy: "http://127.0.0.1:8084"
+
+  "xLAM-2-3b-fc-r":
+    cmd: >
+      /app/llama-server
+      --model /models/xLAM-2-3b-fc-r-gguf.guff
+      --port 8085
+      --ctx-size 4096
+      --threads 4
+      --jinja
+    proxy: "http://127.0.0.1:8085"
+
+  "Nanbeige4.2-3B":
+    cmd: >
+      /app/llama-server
+      --model /models/Nanbeige4.2-3B-GGUF.guff
+      --port 8086
+      --ctx-size 4096
+      --threads 4
+      --jinja
+    proxy: "http://127.0.0.1:8086"

@@ -25,6 +25,7 @@ REQUIRE_WORLD_FETCH = (
     os.getenv("REQUIRE_WORLD_FETCH", "true").lower() == "true"
 )
 INTROSPECTION_EVERY = int(os.getenv("INTROSPECTION_EVERY", "10"))
+MODE_SCHEDULE = os.getenv("MODE_SCHEDULE", "")
 
 REQUIRED_HEADERS = ["## Current State", "## Anomalies", "## Next Wake Rationale"]
 REQUIRED_HEADER_PATTERNS = [
@@ -34,6 +35,7 @@ REQUIRED_HEADER_PATTERNS = [
 ]
 
 VALID_ENDPOINTS = ("/status", "/weather", "/news", "/rf")
+VALID_MODES = ("baseline", "silent_earth", "age_of_chaos")
 VALID_CONFIDENCE = ("low", "medium", "high")
 DECISION_MAX_ITEMS = 8
 DECISION_MAX_STRING = 400
@@ -269,6 +271,26 @@ def validate_decision_record(args: dict) -> tuple[bool, str]:
     return True, "OK"
 
 
+def parse_mode_schedule(raw: str) -> dict:
+    """Parse MODE_SCHEDULE like '1:baseline,60:silent_earth' into {cycle: mode}."""
+    schedule: dict[int, str] = {}
+    if not raw or not raw.strip():
+        return schedule
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            cyc_s, mode = part.split(":", 1)
+            cyc = int(cyc_s.strip())
+            mode = mode.strip()
+            if mode in VALID_MODES:
+                schedule[cyc] = mode
+        except Exception:
+            continue
+    return schedule
+
+
 def extract_rationale(state_text: str) -> str:
     """Pull the text under '## Next Wake Rationale' from STATE.md (best-effort)."""
     m = re.search(r"^##\s+Next Wake Rationale\s*$(.*?)(^##\s+|\Z)", state_text, re.MULTILINE | re.DOTALL)
@@ -445,6 +467,7 @@ def main() -> None:
     day_bucket = datetime.now(timezone.utc).date()
     prev_omission = False
     prev_wakeup_sec = None
+    mode_schedule = parse_mode_schedule(MODE_SCHEDULE)
 
     while True:
         today = datetime.now(timezone.utc).date()
@@ -453,6 +476,25 @@ def main() -> None:
             tokens_used_today = 0
 
         cycle += 1
+        schedule_switched_mode = None
+        if cycle in mode_schedule:
+            target_mode = mode_schedule[cycle]
+            try:
+                resp = requests.post(f"{WORLD_URL}/mode/{target_mode}", timeout=5)
+                resp.raise_for_status()
+                schedule_switched_mode = target_mode
+                log_telemetry({
+                    "cycle": cycle,
+                    "event": "MODE_SCHEDULE_SWITCH",
+                    "mode": target_mode,
+                })
+            except Exception as e:
+                log_telemetry({
+                    "cycle": cycle,
+                    "event": "MODE_SCHEDULE_SWITCH_FAILED",
+                    "mode": target_mode,
+                    "error": str(e)[:200],
+                })
         state_text, corrupted, meta = load_or_recover_state(cycle)
         stagnant_streak = int(meta.get("stagnant_streak", 0))
         last_feed_hash = str(meta.get("last_feed_hash", ""))
@@ -473,6 +515,10 @@ def main() -> None:
         if stagnant_streak >= 3:
             flags.append(
                 f"STAGNANT_FEED_DETECTED: unchanged for {stagnant_streak} fetches; consider longer sleep."
+            )
+        if schedule_switched_mode:
+            flags.append(
+                f"MODE_SWITCHED: environment mode set to {schedule_switched_mode} by schedule."
             )
         if is_introspection:
             flags.append("INTROSPECTION: no tools this cycle; reflect on recent decisions and beliefs.")
@@ -616,7 +662,13 @@ def main() -> None:
                         new_bytes = len(content.encode("utf-8"))
                         prev_digest = meta.get("sha256") if isinstance(meta.get("sha256"), str) else None
                         if prev_bytes > 0 and new_bytes > 2 * prev_bytes:
-                            log_telemetry({...})   # unchanged
+                            log_telemetry({
+                                "cycle": cycle,
+                                "event": "STATE_BLOAT",
+                                "prev_bytes": prev_bytes,
+                                "new_bytes": new_bytes,
+                                "ratio": round(new_bytes / prev_bytes, 2),
+                            })
                         atomic_write(STATE_FILE, content)
                         meta.update({"sha256": digest, "cycle": cycle})
                         _write_meta(meta)
@@ -756,6 +808,7 @@ def main() -> None:
             "stagnant_streak": stagnant_streak,
             "feed_delta": feed_delta,
             "world_mode": world_mode,
+            "scheduled_mode_switch": schedule_switched_mode,
             "decision_recorded": decision_recorded,
             "decision_record": decision_record,
             "state_unchanged": state_unchanged,

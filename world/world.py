@@ -5,7 +5,8 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 CURRENT_MODE = os.getenv("WORLD_MODE", "baseline")
-VALID_MODES = {"baseline", "silent_earth", "age_of_chaos"}
+VALID_ENDPOINTS = ("/status", "/weather", "/news", "/rf")
+VALID_MODES = ("baseline", "silent_earth", "age_of_chaos")
 
 
 def _body_for(path: str) -> tuple[int, dict]:

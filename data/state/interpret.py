@@ -216,6 +216,7 @@ def feed_change_summary(cycles: list[dict]) -> list[str]:
         for kind, count in kinds.most_common()
     ]
 
+
 def state_unchanged_section(cycles: list[dict]) -> list[str]:
     accepted = [c for c in cycles if c.get("wrote_memory")]
     if not accepted:
@@ -238,6 +239,7 @@ def state_unchanged_section(cycles: list[dict]) -> list[str]:
         lines.append("  unchanged write runs: " + ", ".join(
             f"{a}" if a == b else f"{a}–{b}" for a, b in runs))
     return lines
+
 
 def decision_record_section(cycles: list[dict], decisions: list[dict]) -> list[str]:
     recorded = [c for c in cycles if c.get("decision_recorded")]
@@ -266,7 +268,6 @@ def decision_record_section(cycles: list[dict], decisions: list[dict]) -> list[s
         lines.append("  change_trigger counts:")
         for t, n in triggers.most_common(10):
             lines.append(f"    {n}× {t!r}")
-    # Chosen vs actual set_next_wakeup mismatch
     cycle_map = {c.get("cycle"): c for c in cycles}
     mismatches = []
     for d in decisions:
@@ -290,7 +291,6 @@ def introspection_section(cycles: list[dict], narrative: list[dict]) -> list[str
         cyc = rec.get("cycle")
         answer = str(rec.get("introspection_answer", ""))
         lines.append(f"  cycle {cyc}: {answer[:300]!r}")
-        # Compare stated intent with actual telemetry for preceding regular cycles
         prior = [c for c in cycles if not c.get("introspection") and c.get("cycle", 0) < cyc][-3:]
         if prior:
             actual = [(c.get("cycle"), c.get("next_wakeup_sec"), get_decision(c)) for c in prior]
@@ -388,7 +388,16 @@ def behavioral_verdict(cycles: list[dict], events: list[dict], attempts: list[di
     else:
         out.append("World mode not recorded (pre-Pass-2 data).")
 
-    # Decision records summary
+    scheduled = []
+    for e in events:
+        if e.get("event") == "MODE_SCHEDULE_SWITCH":
+            scheduled.append((e.get("cycle"), e.get("mode")))
+    if scheduled:
+        out.append(f"  Scheduled mode switches: {scheduled}.")
+    failed = [e for e in events if e.get("event") == "MODE_SCHEDULE_SWITCH_FAILED"]
+    if failed:
+        out.append(f"  Failed scheduled switches: {[(e.get('cycle'), e.get('mode')) for e in failed]}.")
+
     if decisions:
         conf = Counter(str(d.get("confidence", "?")) for d in decisions)
         out.append(f"Decision records: {len(decisions)} across {n} regular cycles; confidence {dict(conf)}.")
