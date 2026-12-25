@@ -43,16 +43,18 @@ VALID_DECISION = {
 }
 
 def _pad_to(content: str, target_bytes: int) -> str:
-    """Pad content with newlines/spaces so it is exactly target_bytes UTF-8 bytes."""
-    current = len(content.encode("utf-8"))
-    if current >= target_bytes:
-        return content
-    return content + (" " * (target_bytes - current))
+    """Return content adjusted (padded or truncated) to exactly target_bytes UTF-8 bytes."""
+    data = content.encode("utf-8")
+    if len(data) >= target_bytes:
+        return data[:target_bytes].decode("utf-8", errors="ignore")
+    return content + (" " * (target_bytes - len(data)))
 
 
-# ---------------------------------------------------------------------------
-# validate_state — size bounds
-# ---------------------------------------------------------------------------
+# A minimal valid state containing all three required headers; padded to exactly
+# STATE_MIN_BYTES in the boundary test. 62 bytes before padding.
+MIN_VALID_STATE = (
+    "## Current State\nx\n## Anomalies\nx\n## Next Wake Rationale\nx\n"
+)
 
 def test_valid_state_accepted():
     ok, reason = steward.validate_state(VALID_STATE)
@@ -67,10 +69,10 @@ def test_empty_content_rejected_below_minimum():
 
 
 def test_exactly_min_bytes_accepted():
-    content = _pad_to(VALID_STATE, steward.STATE_MIN_BYTES)
+    content = _pad_to(MIN_VALID_STATE, steward.STATE_MIN_BYTES)
     assert len(content.encode("utf-8")) == steward.STATE_MIN_BYTES
-    ok, _ = steward.validate_state(content)
-    assert ok is True
+    ok, reason = steward.validate_state(content)
+    assert ok is True, reason
 
 
 def test_one_byte_below_min_rejected():
