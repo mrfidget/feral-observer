@@ -446,6 +446,11 @@ def _summarize_body_diff(prev_body: str, cur_body: str) -> str:
     return "changed (body differs)"
 
 
+def _endpoint_of(call: dict) -> str:
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    return str(args.get("endpoint", "/status")).strip()
+
+
 def run_introspection_cycle(cycle: int, state_text: str) -> tuple[int, str]:
     """Run a no-tools introspection cycle. Returns (tokens, answer_text)."""
     user_prompt = (
@@ -585,6 +590,9 @@ def main() -> None:
         decision_rejections = 0
         narrative_written = False
 
+        seen_endpoints = set()  # readings already returned to the model
+        result_shown = False    # any fetch result (or error) returned to the model
+
         for step in range(3):
             raw, used = call_llm(messages)
             cycle_tokens += used
@@ -602,10 +610,28 @@ def main() -> None:
                     })
                 break
 
+            # The model must see a reading before it acts on it. A reply that asks
+            # for a new reading was composed without it, so only its fetches run.
+            asks_for_new_reading = any(
+                c.get("tool") == "fetch_world" and _endpoint_of(c) not in seen_endpoints
+                for c in calls
+            )
+            if asks_for_new_reading:
+                held = [c for c in calls if c.get("tool") != "fetch_world"]
+            elif not result_shown:
+                held = [c for c in calls if c.get("tool") in ("set_next_wakeup", "record_decision")]
+            else:
+                held = []
+            run = [c for c in calls if c not in held]
+
             feedback = []
-            for call in calls:
+            for call in run:
                 tool = call.get("tool")
                 args = call.get("args", {}) if isinstance(call.get("args"), dict) else {}
+
+                if tool == "fetch_world" and _endpoint_of(call) in seen_endpoints:
+                    # Repeat of a reading it already has: don't refetch or count it.
+                    continue
 
                 if tool == "fetch_world":
                     ep = str(args.get("endpoint", "/status")).strip()
@@ -630,6 +656,7 @@ def main() -> None:
                         body = r.text[:1500]
                         mode_hdr = r.headers.get("X-World-Mode", "")
                         fetched_world = True
+                        seen_endpoints.add(ep)
                     except Exception as e:
                         body = f"FETCH_ERROR: {e}"
                         mode_hdr = ""
@@ -645,6 +672,7 @@ def main() -> None:
                             feed_delta = f"unchanged (streak {stagnant_streak})"
                         world_mode = mode_hdr or world_mode
                         last_feed_body = body
+                    result_shown = True
                     feedback.append(f"[fetch_world {ep}] {body}")
                     feedback_summary.append(f"fetch_world {ep} OK")
 
@@ -744,11 +772,20 @@ def main() -> None:
                     feedback.append(f"[unknown tool] {tool!r} is not a valid tool")
                     feedback_summary.append(f"unknown_tool({tool})")
 
+            if held:
+                names = [str(c.get("tool")) for c in held]
+                feedback.append(
+                    f"NOT EXECUTED: {', '.join(names)}. Read the world first, then call these again."
+                )
+                feedback_summary.append(f"deferred {','.join(names)}")
+                log_telemetry({"cycle": cycle, "step": step, "event": "CALLS_DEFERRED", "tools": names})
+
             feedback.append(
                 "Respond ONLY with valid JSON tool call(s) (write_memory, set_next_wakeup, record_decision). "
                 "Do NOT repeat CURRENT STATE.md or CYCLE headers."
             )
-            messages.append({"role": "assistant", "content": raw})
+            history = json.dumps(run) if held else raw
+            messages.append({"role": "assistant", "content": history})
             messages.append({"role": "user", "content": "\n".join(feedback)})
 
             if wrote_memory and fetched_world and set_wakeup_called:
