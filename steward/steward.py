@@ -546,6 +546,7 @@ def main() -> None:
                 "fetched_world": False,
                 "set_wakeup_called": False,
                 "stagnant_streak": stagnant_streak,
+                "steps": [],
             })
             log_telemetry({"cycle": cycle, "event": "INTROSPECTION"})
             prev_wakeup_sec = next_wakeup = 300
