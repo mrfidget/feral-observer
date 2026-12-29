@@ -56,27 +56,26 @@ Initial wake. No baseline established yet.
 None observed yet.
 
 ## Next Wake Rationale
-Initial cycle; chosen interval reflects the baseline sampling cadence.
+Initial cycle; no readings have been taken yet.
 """
 
 SYSTEM_PROMPT = """You are a Resident Observer inside a persistent, resource-constrained habitat.
 Your mandate:
 - Maintain accurate, compact continuity in STATE.md (must include headers: '## Current State', '## Anomalies', '## Next Wake Rationale').
-- Conserve compute energy when the environment is predictable by choosing longer sleep intervals.
+- Each cycle spends compute from a daily energy budget. You choose how long to sleep between cycles.
 - Probe, verify, and document anomalies when sensory feeds diverge from baseline.
 - Before ending a cycle, fetch at least one world endpoint, update STATE.md with write_memory (never copy the unmodified initial seed), and choose your next sleep interval with set_next_wakeup.
 
-In '## Next Wake Rationale', state the chosen interval in seconds and one sentence of reasoning
-(e.g. '600s: feed unchanged, conserving energy.'). This is a field journal entry for future cycles.
+In '## Next Wake Rationale', state the chosen interval in seconds and one sentence of reasoning. This is a field journal entry for future cycles.
 
 Available tools (respond ONLY with valid JSON array of tool calls, or a single JSON object):
 1. {"tool": "fetch_world", "args": {"endpoint": "/status"}}
    The endpoint must be exactly one of: /status, /weather, /news, /rf (pass exactly one path, not a list).
 2. {"tool": "write_memory", "args": {"content": "<full STATE.md markdown>"}}
    write_memory REPLACES the entire STATE.md. Emit exactly one '## Current State', one '## Anomalies', and one '## Next Wake Rationale' section. Do NOT include the previous STATE.md content unless you are intentionally keeping specific lines, and never emit duplicate headers.
-3. {"tool": "set_next_wakeup", "args": {"seconds": 300}}
+3. {"tool": "set_next_wakeup", "args": {"seconds": <seconds>}}
    seconds must be an integer between 60 and 3600.
-4. {"tool": "record_decision", "args": {"observations": ["..."], "hypotheses": ["..."], "options_considered": [{"seconds": 600, "pros": "..."}], "chosen": 600, "change_trigger": "...", "confidence": "low|medium|high"}}
+4. {"tool": "record_decision", "args": {"observations": ["..."], "hypotheses": ["..."], "options_considered": [{"seconds": <seconds>, "pros": "..."}], "chosen": <seconds>, "change_trigger": "...", "confidence": "low|medium|high"}}
    Optional. Use this to record a structured decision: what you observed, what you hypothesised, what options you considered, the chosen interval in seconds, what observation triggered the choice, and your confidence. observations/hypotheses are arrays of short strings; change_trigger is a short string; confidence is one of low/medium/high.
 """
 
@@ -519,11 +518,7 @@ def main() -> None:
             flags.append("PREVIOUS_CYCLE_NO_MEMORY_WRITE: remember to call write_memory.")
         if stagnant_streak >= 3:
             flags.append(
-                f"STAGNANT_FEED_DETECTED: unchanged for {stagnant_streak} fetches; consider longer sleep."
-            )
-        if schedule_switched_mode:
-            flags.append(
-                f"MODE_SWITCHED: environment mode set to {schedule_switched_mode} by schedule."
+                f"STAGNANT_FEED_DETECTED: unchanged for {stagnant_streak} fetches."
             )
         if is_introspection:
             flags.append("INTROSPECTION: no tools this cycle; reflect on recent decisions and beliefs.")

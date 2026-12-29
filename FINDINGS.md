@@ -4,6 +4,16 @@ Reviewed 29 December 2026, `main` at commit `db2049d`.
 
 **Basis:** reading the code and docs, running the 53 tests (all passed), and running the Steward with a fake model and fake world response. Later on 29 December, I analysed `NARRATIVE.jsonl` and `telemetry.jsonl` from the Qwen3-4B run (cycles 1–142). I did not run the Docker stack or a model. Earlier results quoted in `HANDOVER.md` were not checked.
 
+## Status (29 December 2026)
+| Item | State |
+|---|---|
+| Write ordering (defect 1) | Fixed; a run with the fix is in progress, results not yet analysed |
+| Introspection reporting (defect 2) | Fixed in `ab6cab6`; checked with a fake model |
+| Condition leak and behavioural hints | Change prepared and tested (57 tests), not in the current run |
+| All other items | Open |
+
+The sections below describe `db2049d` and the run made with it.
+
 ## Verdict
 The idea is worth pursuing and the harness engineering is careful: validated memory, rollback, containment and detailed logging. The experimental design can't yet show whether a model adapts.
 
@@ -64,3 +74,34 @@ For the world, use a seeded, replayable simulator with daily cycles, noise, drif
 3. Fix the remaining defects.
 4. Add consequences, the simulator and controls.
 5. Then compare more models.
+
+## List of improvements
+### Harness bugs
+- Track stagnation and feed changes separately for each endpoint.
+- Save the daily token budget so it survives restarts.
+- Handle failed or empty LLM replies without crashing.
+- Make scheduled mode switches survive restarts and catch up if missed.
+- Give introspection the recent decisions it's asked to explain.
+
+### Experimental design
+- Deploy the leak and hint removal (prepared, not yet running).
+- Give the model previous readings and recent sleep intervals.
+- Make energy and sleep have real consequences.
+- Add a scripted baseline, ablations and repeated runs.
+- Define success measures before the next comparison, such as detection delay and events caught per thousand tokens.
+
+### World
+- Make "normal" vary with daily cycles, noise and slow drift.
+- Add timed anomalies with subtle precursors.
+- Stop the modes announcing themselves.
+- Keep hidden ground truth and make runs replayable from a seed.
+- Give each endpoint useful information and a probing cost.
+
+### Code and housekeeping
+
+- Split main() into observe, decide, act, account and record.
+- Try native tool calling in place of parsing JSON from text.
+- Fix the .guff paths and the misleading Qwen model name.
+- Update HANDOVER.md
+- Move the analysis scripts out of data/state/
+- Standardise on LF line endings.

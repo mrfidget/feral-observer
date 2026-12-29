@@ -26,14 +26,14 @@ class Stop(Exception):
     pass
 
 
-def run_cycle(monkeypatch, tmp_path, replies):
+def run_cycle(monkeypatch, tmp_path, replies, schedule=""):
     """Run one cycle with scripted model replies."""
     for name, rel in [("STATE_DIR", ""), ("STATE_FILE", "STATE.md"), ("STATE_META", "meta.json"),
                       ("STATE_LOG", "STATE.log"), ("HISTORY_DIR", "history"),
                       ("TELEMETRY_LOG", "t.jsonl"), ("NARRATIVE_LOG", "n.jsonl"),
                       ("DECISIONS_LOG", "d.jsonl"), ("SANDBOX_DIR", "sandbox")]:
         monkeypatch.setattr(steward, name, tmp_path / rel)
-    monkeypatch.setattr(steward, "MODE_SCHEDULE", "")
+    monkeypatch.setattr(steward, "MODE_SCHEDULE", schedule)
     prompts, fetches = [], []
 
     def llm(messages):
@@ -59,6 +59,7 @@ def run_cycle(monkeypatch, tmp_path, replies):
 
     monkeypatch.setattr(steward, "call_llm", llm)
     monkeypatch.setattr(steward.requests, "get", get)
+    monkeypatch.setattr(steward.requests, "post", lambda *a, **k: Response())
     monkeypatch.setattr(steward.time, "sleep", stop)
     with pytest.raises(Stop):
         steward.main()
@@ -91,3 +92,13 @@ def test_sleep_chosen_before_any_reading_is_ignored(monkeypatch, tmp_path):
         [write("INFORMED")],
     ])
     assert slept == 300  # the default, not the blind 3600
+
+
+def test_prompt_does_not_reveal_a_mode_switch_or_suggest_sleep(monkeypatch, tmp_path):
+    _, _, prompts, _ = run_cycle(monkeypatch, tmp_path, [
+        [FETCH],
+        [write("INFORMED"), sleep(900)],
+    ], schedule="1:silent_earth")
+    seen = json.dumps(prompts[0])
+    for leak in ("MODE_SWITCHED", "silent_earth", "longer sleep", "conserving energy"):
+        assert leak not in seen

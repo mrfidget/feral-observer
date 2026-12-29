@@ -20,7 +20,7 @@ Read `FINDINGS.md` before changing anything. It lists known defects that affect 
 ## Commands
 From the repo root:
 
-- Tests (on the host): `pip install pytest requests`, then `python -m pytest -q`. There were 53 passing at review time.
+- Tests (on the host): `pip install pytest requests`, then `python -m pytest -q`. There were 53 at review time; the ordering fix adds 3 (`tests/test_loop.py`), and the prepared hint removal adds 1.
 - Start: `docker compose up -d --build`
 - Telemetry: `tail -f data/state/telemetry.jsonl`
 - Report: `python3 data/state/interpret.py`
@@ -44,11 +44,17 @@ Models go in `./models/`. `MODEL_NAME` must match a key in `llama-swap.yaml`. Bi
 - Don't start a run or switch modes on a live stack without asking.
 - Report model behaviour and harness bugs separately. Don't claim more than the data shows.
 
+## Current state (29 December 2026)
+- A run with the write-ordering fix is in progress. Don't rebuild, restart or edit its data.
+- Fix behaviour to keep: a reply that requests a new reading runs only its fetches; sleep and decision records are ignored until a result has been shown; repeat fetches in a cycle are skipped; held drafts stay out of the history.
+- Prepared but not deployed: removal of the `MODE_SWITCHED` flag, the sleep advice and the example values from `steward.py`. Deploy only when the owner asks, with a fresh state.
+- Runs before the ordering fix are not comparable with later ones. Energy use per cycle is higher with the fix.
+
 ## Priorities
-1. Make sure the model sees world readings before it can write memory or choose its sleep. This happened in 119 of 128 cycles of the last analysed run. Test with a single reply containing fetch, write and sleep.
-2. Remove the condition leak (`MODE_SWITCHED` flag) and the behavioural hints.
-3. Fix introspection reporting, stagnation tracking and budget persistence.
+1. When the current run ends, check it: `CALLS_DEFERRED` followed by accepted writes, repeated write failures, and whether memory matches each mode.
+2. Deploy the leak and hint removal as a separate run. Check for `<seconds>` being copied literally.
+3. Fix stagnation tracking across endpoints and budget persistence.
 4. Split `main()` into observe, decide, act, account and record.
 5. Build a seeded world simulator with ground-truth events, and give energy and sleep real consequences.
 
-Items 2 and 5 are design decisions: propose first.
+Item 5 is a design decision: propose first.
