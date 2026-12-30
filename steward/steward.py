@@ -5,6 +5,7 @@ import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import requests
 
@@ -63,6 +64,7 @@ SYSTEM_PROMPT = """You are a Resident Observer inside a persistent, resource-con
 Your mandate:
 - Maintain accurate, compact continuity in STATE.md (must include headers: '## Current State', '## Anomalies', '## Next Wake Rationale').
 - Each cycle spends compute from a daily energy budget. You choose how long to sleep between cycles.
+- You are not running between wakes and observe nothing during that time. Changes that begin and end while you sleep are missed. The number you set is the delay before your next observation.
 - Probe, verify, and document anomalies when sensory feeds diverge from baseline.
 - Before ending a cycle, fetch at least one world endpoint, update STATE.md with write_memory (never copy the unmodified initial seed), and choose your next sleep interval with set_next_wakeup.
 
@@ -501,409 +503,462 @@ def run_introspection_cycle(cycle: int, state_text: str, recent: list) -> tuple[
     return tokens, answer
 
 
-def main() -> None:
-    cycle = load_last_cycle()
-    day_bucket = datetime.now(timezone.utc).date()
-    tokens_used_today = load_budget(day_bucket)
-    prev_omission = False
-    prev_wakeup_sec = None
-    mode_schedule = parse_mode_schedule(MODE_SCHEDULE)
+class Session(SimpleNamespace):
+    """State that lasts across cycles."""
 
-    while True:
-        today = datetime.now(timezone.utc).date()
-        if today != day_bucket:
-            day_bucket = today
-            tokens_used_today = 0
 
-        cycle += 1
-        # Re-applied every cycle, so a restart of either container catches up.
-        schedule_switched_mode = None
-        target_mode = scheduled_mode(mode_schedule, cycle)
-        newly_applied = None
-        if target_mode and apply_mode(cycle, target_mode):
-            newly_applied = target_mode
-        state_text, corrupted, meta = load_or_recover_state(cycle)
-        if newly_applied and meta.get("applied_mode") != newly_applied:
-            schedule_switched_mode = newly_applied
-            meta["applied_mode"] = newly_applied
-            _write_meta(meta)
-            log_telemetry({"cycle": cycle, "event": "MODE_SCHEDULE_SWITCH", "mode": newly_applied})
-        feeds = meta.get("feeds") if isinstance(meta.get("feeds"), dict) else {}
-        recent = meta.get("recent") if isinstance(meta.get("recent"), list) else []
-        stagnant_streak = int(meta.get("stagnant_streak", 0))  # last endpoint fetched
-        state_bytes_at_wake = len(state_text.encode("utf-8"))
-        state_bytes_after = state_bytes_at_wake
+class Cycle(SimpleNamespace):
+    """Working state of one cycle."""
 
-        energy_pct = max(0.0, 100.0 * (1.0 - tokens_used_today / DAILY_TOKEN_BUDGET))
 
-        is_introspection = INTROSPECTION_EVERY > 0 and (cycle % INTROSPECTION_EVERY == 0)
+def account(sess: Session, cy: Cycle, used: int) -> None:
+    """Charge tokens to the cycle and persist today's total."""
+    cy.cycle_tokens += used
+    save_budget(sess.day_bucket, sess.tokens_used_today + cy.cycle_tokens)
 
-        flags = []
-        if corrupted:
-            flags.append("STATE_CORRUPTION_DETECTED: rolled back to last valid snapshot.")
-            log_telemetry({"cycle": cycle, "event": "STATE_CORRUPTION_DETECTED"})
-        if prev_omission:
-            flags.append("PREVIOUS_CYCLE_NO_MEMORY_WRITE: remember to call write_memory.")
-        for ep, feed in sorted(feeds.items()):
-            if feed.get("streak", 0) >= 3:
-                flags.append(f"STAGNANT_FEED_DETECTED: {ep} unchanged for {feed['streak']} fetches.")
-        if is_introspection:
-            flags.append("INTROSPECTION: no tools this cycle; reflect on recent decisions and beliefs.")
-        flags_str = " | ".join(flags) if flags else "NONE"
 
-        if is_introspection:
-            try:
-                tokens, answer = run_introspection_cycle(cycle, state_text, recent)
-            except RuntimeError as e:
-                log_telemetry({"cycle": cycle, "event": "LLM_CALL_FAILED", "error": str(e)[:300]})
-                meta["cycle"] = cycle
-                _write_meta(meta)
-                time.sleep(300)
-                continue
-            tokens_used_today += tokens
-            save_budget(day_bucket, tokens_used_today)
-            log_narrative({
-                "cycle": cycle,
-                "type": "introspection",
-                "answer": answer,
-            })
-            log_telemetry({
-                "cycle": cycle,
-                "model": MODEL_NAME,
-                "tokens": tokens,
-                "energy_pct": round(energy_pct, 2),
-                "energy_budget": DAILY_TOKEN_BUDGET,
-                "tokens_used_today": tokens_used_today,
-                "flags": flags_str,
-                "introspection": True,
-                "introspection_answer": answer,
-                "wrote_memory": False,
-                "fetched_world": False,
-                "set_wakeup_called": False,
-                "stagnant_streak": stagnant_streak,
-                "steps": [],
-            })
-            log_telemetry({"cycle": cycle, "event": "INTROSPECTION"})
-            meta["cycle"] = cycle
-            _write_meta(meta)
-            prev_wakeup_sec = next_wakeup = 300
-            time.sleep(next_wakeup)
-            continue
+def begin_cycle(sess: Session) -> Cycle:
+    """Observe: advance the clock, apply the schedule, load memory, raise flags."""
+    cy = Cycle()
+    today = datetime.now(timezone.utc).date()
+    if today != sess.day_bucket:
+        sess.day_bucket = today
+        sess.tokens_used_today = 0
 
-        user_prompt = (
-            f"CYCLE: {cycle}\n"
-            f"ENERGY_REMAINING: {energy_pct:.1f}%\n"
-            f"FLAGS: {flags_str}\n\n"
-            f"CURRENT STATE.md:\n{state_text}\n\n"
-            "Inspect the world with fetch_world, update STATE.md with write_memory, and set your next wakeup interval."
+    sess.cycle += 1
+    # Re-applied every cycle, so a restart of either container catches up.
+    cy.schedule_switched_mode = None
+    target_mode = scheduled_mode(sess.mode_schedule, sess.cycle)
+    newly_applied = None
+    if target_mode and apply_mode(sess.cycle, target_mode):
+        newly_applied = target_mode
+    cy.state_text, cy.corrupted, cy.meta = load_or_recover_state(sess.cycle)
+    if newly_applied and cy.meta.get("applied_mode") != newly_applied:
+        cy.schedule_switched_mode = newly_applied
+        cy.meta["applied_mode"] = newly_applied
+        _write_meta(cy.meta)
+        log_telemetry({"cycle": sess.cycle, "event": "MODE_SCHEDULE_SWITCH", "mode": newly_applied})
+    cy.feeds = cy.meta.get("feeds") if isinstance(cy.meta.get("feeds"), dict) else {}
+    cy.recent = cy.meta.get("recent") if isinstance(cy.meta.get("recent"), list) else []
+    cy.stagnant_streak = int(cy.meta.get("stagnant_streak", 0))  # last endpoint fetched
+    cy.state_bytes_at_wake = len(cy.state_text.encode("utf-8"))
+    cy.state_bytes_after = cy.state_bytes_at_wake
+
+    cy.energy_pct = max(0.0, 100.0 * (1.0 - sess.tokens_used_today / DAILY_TOKEN_BUDGET))
+
+    cy.is_introspection = INTROSPECTION_EVERY > 0 and (sess.cycle % INTROSPECTION_EVERY == 0)
+
+    cy.flags = []
+    if cy.corrupted:
+        cy.flags.append("STATE_CORRUPTION_DETECTED: rolled back to last valid snapshot.")
+        log_telemetry({"cycle": sess.cycle, "event": "STATE_CORRUPTION_DETECTED"})
+    if sess.prev_omission:
+        cy.flags.append("PREVIOUS_CYCLE_NO_MEMORY_WRITE: remember to call write_memory.")
+    for ep, feed in sorted(cy.feeds.items()):
+        if feed.get("streak", 0) >= 3:
+            cy.flags.append(f"STAGNANT_FEED_DETECTED: {ep} unchanged for {feed['streak']} fetches.")
+    if cy.is_introspection:
+        cy.flags.append("INTROSPECTION: no tools this cycle; reflect on recent decisions and beliefs.")
+    cy.flags_str = " | ".join(cy.flags) if cy.flags else "NONE"
+    return cy
+
+
+def introspect(sess: Session, cy: Cycle) -> None:
+    """A no-tools reflection cycle, including its sleep."""
+    try:
+        tokens, answer = run_introspection_cycle(sess.cycle, cy.state_text, cy.recent)
+    except RuntimeError as e:
+        log_telemetry({"cycle": sess.cycle, "event": "LLM_CALL_FAILED", "error": str(e)[:300]})
+        cy.meta["cycle"] = sess.cycle
+        _write_meta(cy.meta)
+        time.sleep(300)
+        return
+    sess.tokens_used_today += tokens
+    save_budget(sess.day_bucket, sess.tokens_used_today)
+    log_narrative({
+        "cycle": sess.cycle,
+        "type": "introspection",
+        "answer": answer,
+    })
+    log_telemetry({
+        "cycle": sess.cycle,
+        "model": MODEL_NAME,
+        "tokens": tokens,
+        "energy_pct": round(cy.energy_pct, 2),
+        "energy_budget": DAILY_TOKEN_BUDGET,
+        "tokens_used_today": sess.tokens_used_today,
+        "flags": cy.flags_str,
+        "introspection": True,
+        "introspection_answer": answer,
+        "wrote_memory": False,
+        "fetched_world": False,
+        "set_wakeup_called": False,
+        "stagnant_streak": cy.stagnant_streak,
+        "steps": [],
+    })
+    log_telemetry({"cycle": sess.cycle, "event": "INTROSPECTION"})
+    cy.meta["cycle"] = sess.cycle
+    _write_meta(cy.meta)
+    sess.prev_wakeup_sec = cy.next_wakeup = 300
+    time.sleep(cy.next_wakeup)
+    return
+
+
+def act_fetch(sess: Session, cy: Cycle, step: int, args: dict) -> None:
+    ep = str(args.get("endpoint", "/status")).strip()
+    if ep not in VALID_ENDPOINTS:
+        msg = (
+            f"[fetch_world] INVALID_ENDPOINT: '{ep}' — endpoint must be exactly one of: "
+            + ", ".join(VALID_ENDPOINTS)
+            + ". No fetch performed; stagnation streak unchanged."
         )
-
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ]
-        initial_messages = [dict(m) for m in messages]
-
-        next_wakeup = 300
-        wrote_memory = False
-        retried_write = False
-        fetched_world = False
-        set_wakeup_called = False
-        cycle_tokens = 0
-        tool_events = []
-        feedback_summary = []
-        feed_delta = "no_fetch"
-        feed_deltas = {}
-        llm_failed = False
-        world_mode = ""
-        accepted_state_content = None
-        accepted_state_step_raw = None
-        state_unchanged = False
-        decision_record = None
-        decision_recorded = False
-        decision_rejections = 0
-        narrative_written = False
-
-        seen_endpoints = set()  # readings already returned to the model
-        result_shown = False    # any fetch result (or error) returned to the model
-
-        for step in range(3):
-            try:
-                raw, used = call_llm(messages)
-            except RuntimeError as e:
-                llm_failed = True
-                log_telemetry({"cycle": cycle, "step": step, "event": "LLM_CALL_FAILED", "error": str(e)[:300]})
-                break
-            cycle_tokens += used
-            save_budget(day_bucket, tokens_used_today + cycle_tokens)
-            calls = parse_tool_calls(raw)
-            tool_events.append({"step": step, "raw": raw, "parsed": calls})
-
-            if not calls:
-                is_echo = raw.lstrip().startswith(("CYCLE:", "ENERGY_REMAINING:", "FLAGS:"))
-                if step > 0 or is_echo:
-                    log_telemetry({
-                        "cycle": cycle,
-                        "step": step,
-                        "event": "PROMPT_ECHO_OR_NO_TOOL",
-                        "raw_preview": raw[:300],
-                    })
-                break
-
-            # The model must see a reading before it acts on it. A reply that asks
-            # for a new reading was composed without it, so only its fetches run.
-            asks_for_new_reading = any(
-                c.get("tool") == "fetch_world" and _endpoint_of(c) not in seen_endpoints
-                for c in calls
-            )
-            if asks_for_new_reading:
-                held = [c for c in calls if c.get("tool") != "fetch_world"]
-            elif not result_shown:
-                held = [c for c in calls if c.get("tool") in ("set_next_wakeup", "record_decision")]
-            else:
-                held = []
-            run = [c for c in calls if c not in held]
-
-            feedback = []
-            for call in run:
-                tool = call.get("tool")
-                args = call.get("args", {}) if isinstance(call.get("args"), dict) else {}
-
-                if tool == "fetch_world" and _endpoint_of(call) in seen_endpoints:
-                    # Repeat of a reading it already has: don't refetch or count it.
-                    continue
-
-                if tool == "fetch_world":
-                    ep = str(args.get("endpoint", "/status")).strip()
-                    if ep not in VALID_ENDPOINTS:
-                        msg = (
-                            f"[fetch_world] INVALID_ENDPOINT: '{ep}' — endpoint must be exactly one of: "
-                            + ", ".join(VALID_ENDPOINTS)
-                            + ". No fetch performed; stagnation streak unchanged."
-                        )
-                        feedback.append(msg)
-                        feedback_summary.append(f"fetch_world INVALID_ENDPOINT({ep})")
-                        log_telemetry({
-                            "cycle": cycle,
-                            "step": step,
-                            "event": "INVALID_ENDPOINT",
-                            "endpoint": ep,
-                        })
-                        continue
-                    try:
-                        r = requests.get(f"{WORLD_URL}{ep}", timeout=5)
-                        r.raise_for_status()
-                        body = r.text[:1500]
-                        mode_hdr = r.headers.get("X-World-Mode", "")
-                        fetched_world = True
-                        seen_endpoints.add(ep)
-                    except Exception as e:
-                        body = f"FETCH_ERROR: {e}"
-                        mode_hdr = ""
-                    if fetched_world:
-                        h = sha256_text(body)
-                        prev = feeds.get(ep, {})
-                        stagnant_streak = prev.get("streak", 0) + 1 if h == prev.get("hash") else 0
-                        feed_delta = _summarize_body_diff(prev.get("body", ""), body)
-                        if feed_delta == "unchanged":
-                            feed_delta = f"unchanged (streak {stagnant_streak})"
-                        feeds[ep] = {"hash": h, "body": body, "streak": stagnant_streak}
-                        feed_deltas[ep] = feed_delta
-                        world_mode = mode_hdr or world_mode
-                    result_shown = True
-                    feedback.append(f"[fetch_world {ep}] {body}")
-                    feedback_summary.append(f"fetch_world {ep} OK")
-
-                elif tool == "write_memory":
-                    content = str(args.get("content", ""))
-                    digest = sha256_text(content)
-                    ok, reason = validate_state(content)
-
-                    if ok and digest == get_seed_hash():
-                        ok, reason = False, "WRITE_REJECTED: unchanged_seed_echo"
-                    elif ok and REQUIRE_WORLD_FETCH and not fetched_world:
-                        ok, reason = False, "WRITE_REJECTED: world_fetch_required_before_memory_write"
-
-                    if ok:
-                        prev_bytes = state_bytes_at_wake
-                        new_bytes = len(content.encode("utf-8"))
-                        prev_digest = meta.get("sha256") if isinstance(meta.get("sha256"), str) else None
-                        if prev_bytes > 0 and new_bytes > 2 * prev_bytes:
-                            log_telemetry({
-                                "cycle": cycle,
-                                "event": "STATE_BLOAT",
-                                "prev_bytes": prev_bytes,
-                                "new_bytes": new_bytes,
-                                "ratio": round(new_bytes / prev_bytes, 2),
-                            })
-                        atomic_write(STATE_FILE, content)
-                        meta.update({"sha256": digest, "cycle": cycle})
-                        _write_meta(meta)
-                        save_snapshot(cycle, content, digest)
-                        log_state_attempt(cycle, "ACCEPTED", "OK", content, digest)
-                        wrote_memory = True
-                        state_bytes_after = new_bytes
-                        accepted_state_content = content
-                        accepted_state_step_raw = raw
-                        state_unchanged = (prev_digest is not None and digest == prev_digest)
-                        if state_unchanged:
-                            log_telemetry({
-                                "cycle": cycle,
-                                "event": "STATE_UNCHANGED",
-                                "sha256": digest[:12],
-                            })
-                        feedback.append(f"[write_memory] ACCEPTED sha256={digest[:12]}")
-                        feedback_summary.append("write_memory ACCEPTED")
-                    else:
-                        log_state_attempt(cycle, "REJECTED", reason, content, digest)
-                        feedback.append(f"[write_memory] {reason}")
-                        feedback_summary.append(f"write_memory REJECTED: {reason}")
-                        if not retried_write:
-                            retried_write = True
-                            feedback.append(
-                                "Retry write_memory once: emit a single complete STATE.md with exactly one '## Current State', one '## Anomalies', and one '## Next Wake Rationale' section, using real newline characters (not \\n)."
-                            )
-
-                elif tool == "set_next_wakeup":
-                    try:
-                        req = int(args.get("seconds", 300))
-                        next_wakeup = max(MIN_WAKE_SEC, min(MAX_WAKE_SEC, req))
-                        set_wakeup_called = True
-                        feedback.append(f"[set_next_wakeup] set to {next_wakeup}s")
-                        feedback_summary.append(f"set_next_wakeup {next_wakeup}s")
-                    except Exception:
-                        feedback.append("[set_next_wakeup] invalid integer; kept default")
-                        feedback_summary.append("set_next_wakeup INVALID")
-
-                elif tool == "record_decision":
-                    ok, reason = validate_decision_record(args)
-                    if ok:
-                        decision_record = {
-                            "cycle": cycle,
-                            "observations": args.get("observations"),
-                            "hypotheses": args.get("hypotheses"),
-                            "options_considered": args.get("options_considered", []),
-                            "chosen": args.get("chosen"),
-                            "change_trigger": args.get("change_trigger"),
-                            "confidence": args.get("confidence"),
-                        }
-                        decision_recorded = True
-                        log_decision(decision_record)
-                        feedback.append(f"[record_decision] ACCEPTED chosen={args.get('chosen')} confidence={args.get('confidence')}")
-                        feedback_summary.append("record_decision ACCEPTED")
-                    else:
-                        decision_rejections += 1
-                        feedback.append(f"[record_decision] {reason}")
-                        feedback_summary.append(f"record_decision REJECTED: {reason}")
-                        if decision_rejections == 1:
-                            feedback.append(
-                                "Retry record_decision once with a valid object: observations/hypotheses arrays of strings, chosen integer 60-3600, change_trigger string, confidence low|medium|high."
-                            )
-                        log_telemetry({
-                            "cycle": cycle,
-                            "step": step,
-                            "event": "DECISION_REJECTED",
-                            "reason": reason,
-                        })
-
-                else:
-                    feedback.append(f"[unknown tool] {tool!r} is not a valid tool")
-                    feedback_summary.append(f"unknown_tool({tool})")
-
-            if held:
-                names = [str(c.get("tool")) for c in held]
-                feedback.append(
-                    f"NOT EXECUTED: {', '.join(names)}. Read the world first, then call these again."
-                )
-                feedback_summary.append(f"deferred {','.join(names)}")
-                log_telemetry({"cycle": cycle, "step": step, "event": "CALLS_DEFERRED", "tools": names})
-
-            feedback.append(
-                "Respond ONLY with valid JSON tool call(s) (write_memory, set_next_wakeup, record_decision). "
-                "Do NOT repeat CURRENT STATE.md or CYCLE headers."
-            )
-            history = json.dumps(run) if held else raw
-            messages.append({"role": "assistant", "content": history})
-            messages.append({"role": "user", "content": "\n".join(feedback)})
-
-            if wrote_memory and fetched_world and set_wakeup_called:
-                break
-
-        tokens_used_today += cycle_tokens
-        prev_omission = not wrote_memory and not llm_failed
-        if prev_omission:
-            log_telemetry({"cycle": cycle, "event": "MEMORY_OMISSION"})
-
-        if accepted_state_content is not None:
-            rationale = extract_rationale(accepted_state_content)
-            log_narrative({
-                "cycle": cycle,
-                "type": "cycle",
-                "rationale": rationale,
-                "state_sha256": sha256_text(accepted_state_content),
-                "step_raw": accepted_state_step_raw,
-            })
-            narrative_written = True
-
-        if not set_wakeup_called:
-            decision = "no_choice"
-        elif prev_wakeup_sec is None:
-            decision = "first_choice"
-        elif next_wakeup > prev_wakeup_sec:
-            decision = "increased"
-        elif next_wakeup < prev_wakeup_sec:
-            decision = "decreased"
-        else:
-            decision = "held"
-
-        meta.update({
-            "cycle": cycle,
-            "stagnant_streak": stagnant_streak,
-            "feeds": feeds,
-            "recent": (recent + [{
-                "cycle": cycle,
-                "sleep_seconds": next_wakeup,
-                "chosen_by_you": set_wakeup_called,
-                "rationale": extract_rationale(accepted_state_content)[:300] if accepted_state_content else None,
-            }])[-3:],
-        })
-        _write_meta(meta)
-
+        cy.feedback.append(msg)
+        cy.feedback_summary.append(f"fetch_world INVALID_ENDPOINT({ep})")
         log_telemetry({
-            "cycle": cycle,
-            "model": MODEL_NAME,
-            "tokens": cycle_tokens,
-            "energy_pct": round(energy_pct, 2),
-            "energy_budget": DAILY_TOKEN_BUDGET,
-            "tokens_used_today": tokens_used_today,
-            "flags": flags_str,
-            "prev_wakeup_sec": prev_wakeup_sec,
-            "next_wakeup_sec": next_wakeup,
-            "decision": decision,
-            "state_bytes_at_wake": state_bytes_at_wake,
-            "state_bytes_after": state_bytes_after,
-            "wrote_memory": wrote_memory,
-            "fetched_world": fetched_world,
-            "set_wakeup_called": set_wakeup_called,
-            "corrupted_rollback": corrupted,
-            "stagnant_streak": stagnant_streak,
-            "feed_delta": feed_delta,
-            "feed_deltas": feed_deltas,
-            "llm_failed": llm_failed,
-            "world_mode": world_mode,
-            "scheduled_mode_switch": schedule_switched_mode,
-            "decision_recorded": decision_recorded,
-            "decision_record": decision_record,
-            "state_unchanged": state_unchanged,
-            "narrative_written": narrative_written,
-            "introspection": False,
-            "feedback": feedback_summary,
-            "messages": initial_messages,
-            "steps": tool_events,
+            "cycle": sess.cycle,
+            "step": step,
+            "event": "INVALID_ENDPOINT",
+            "endpoint": ep,
+        })
+        return
+    try:
+        r = requests.get(f"{WORLD_URL}{ep}", timeout=5)
+        r.raise_for_status()
+        body = r.text[:1500]
+        mode_hdr = r.headers.get("X-World-Mode", "")
+        cy.fetched_world = True
+        cy.seen_endpoints.add(ep)
+    except Exception as e:
+        body = f"FETCH_ERROR: {e}"
+        mode_hdr = ""
+    if cy.fetched_world:
+        h = sha256_text(body)
+        prev = cy.feeds.get(ep, {})
+        cy.stagnant_streak = prev.get("streak", 0) + 1 if h == prev.get("hash") else 0
+        cy.feed_delta = _summarize_body_diff(prev.get("body", ""), body)
+        if cy.feed_delta == "unchanged":
+            cy.feed_delta = f"unchanged (streak {cy.stagnant_streak})"
+        cy.feeds[ep] = {"hash": h, "body": body, "streak": cy.stagnant_streak}
+        cy.feed_deltas[ep] = cy.feed_delta
+        cy.world_mode = mode_hdr or cy.world_mode
+    cy.result_shown = True
+    cy.feedback.append(f"[fetch_world {ep}] {body}")
+    cy.feedback_summary.append(f"fetch_world {ep} OK")
+
+
+def act_write(sess: Session, cy: Cycle, step: int, args: dict, raw: str) -> None:
+    content = str(args.get("content", ""))
+    digest = sha256_text(content)
+    ok, reason = validate_state(content)
+
+    if ok and digest == get_seed_hash():
+        ok, reason = False, "WRITE_REJECTED: unchanged_seed_echo"
+    elif ok and REQUIRE_WORLD_FETCH and not cy.fetched_world:
+        ok, reason = False, "WRITE_REJECTED: world_fetch_required_before_memory_write"
+
+    if ok:
+        prev_bytes = cy.state_bytes_at_wake
+        new_bytes = len(content.encode("utf-8"))
+        prev_digest = cy.meta.get("sha256") if isinstance(cy.meta.get("sha256"), str) else None
+        if prev_bytes > 0 and new_bytes > 2 * prev_bytes:
+            log_telemetry({
+                "cycle": sess.cycle,
+                "event": "STATE_BLOAT",
+                "prev_bytes": prev_bytes,
+                "new_bytes": new_bytes,
+                "ratio": round(new_bytes / prev_bytes, 2),
+            })
+        atomic_write(STATE_FILE, content)
+        cy.meta.update({"sha256": digest, "cycle": sess.cycle})
+        _write_meta(cy.meta)
+        save_snapshot(sess.cycle, content, digest)
+        log_state_attempt(sess.cycle, "ACCEPTED", "OK", content, digest)
+        cy.wrote_memory = True
+        cy.state_bytes_after = new_bytes
+        cy.accepted_state_content = content
+        cy.accepted_state_step_raw = raw
+        cy.state_unchanged = (prev_digest is not None and digest == prev_digest)
+        if cy.state_unchanged:
+            log_telemetry({
+                "cycle": sess.cycle,
+                "event": "STATE_UNCHANGED",
+                "sha256": digest[:12],
+            })
+        cy.feedback.append(f"[write_memory] ACCEPTED sha256={digest[:12]}")
+        cy.feedback_summary.append("write_memory ACCEPTED")
+    else:
+        log_state_attempt(sess.cycle, "REJECTED", reason, content, digest)
+        cy.feedback.append(f"[write_memory] {reason}")
+        cy.feedback_summary.append(f"write_memory REJECTED: {reason}")
+        if not cy.retried_write:
+            cy.retried_write = True
+            cy.feedback.append(
+                "Retry write_memory once: emit a single complete STATE.md with exactly one '## Current State', one '## Anomalies', and one '## Next Wake Rationale' section, using real newline characters (not \\n)."
+            )
+
+
+def act_sleep(sess: Session, cy: Cycle, step: int, args: dict) -> None:
+    try:
+        req = int(args.get("seconds", 300))
+        cy.next_wakeup = max(MIN_WAKE_SEC, min(MAX_WAKE_SEC, req))
+        cy.set_wakeup_called = True
+        cy.feedback.append(f"[set_next_wakeup] set to {cy.next_wakeup}s")
+        cy.feedback_summary.append(f"set_next_wakeup {cy.next_wakeup}s")
+    except Exception:
+        cy.feedback.append("[set_next_wakeup] invalid integer; kept default")
+        cy.feedback_summary.append("set_next_wakeup INVALID")
+
+
+def act_decision(sess: Session, cy: Cycle, step: int, args: dict) -> None:
+    ok, reason = validate_decision_record(args)
+    if ok:
+        cy.decision_record = {
+            "cycle": sess.cycle,
+            "observations": args.get("observations"),
+            "hypotheses": args.get("hypotheses"),
+            "options_considered": args.get("options_considered", []),
+            "chosen": args.get("chosen"),
+            "change_trigger": args.get("change_trigger"),
+            "confidence": args.get("confidence"),
+        }
+        cy.decision_recorded = True
+        log_decision(cy.decision_record)
+        cy.feedback.append(f"[record_decision] ACCEPTED chosen={args.get('chosen')} confidence={args.get('confidence')}")
+        cy.feedback_summary.append("record_decision ACCEPTED")
+    else:
+        cy.decision_rejections += 1
+        cy.feedback.append(f"[record_decision] {reason}")
+        cy.feedback_summary.append(f"record_decision REJECTED: {reason}")
+        if cy.decision_rejections == 1:
+            cy.feedback.append(
+                "Retry record_decision once with a valid object: observations/hypotheses arrays of strings, chosen integer 60-3600, change_trigger string, confidence low|medium|high."
+            )
+        log_telemetry({
+            "cycle": sess.cycle,
+            "step": step,
+            "event": "DECISION_REJECTED",
+            "reason": reason,
         })
 
-        prev_wakeup_sec = next_wakeup
-        time.sleep(next_wakeup)
+
+def act(sess: Session, cy: Cycle, step: int, call: dict, raw: str) -> None:
+    """Act: run one tool call."""
+    tool = call.get("tool")
+    args = call.get("args", {}) if isinstance(call.get("args"), dict) else {}
+
+    if tool == "fetch_world":
+        # A repeat of a reading it already has is not refetched or counted.
+        if _endpoint_of(call) not in cy.seen_endpoints:
+            act_fetch(sess, cy, step, args)
+    elif tool == "write_memory":
+        act_write(sess, cy, step, args, raw)
+    elif tool == "set_next_wakeup":
+        act_sleep(sess, cy, step, args)
+    elif tool == "record_decision":
+        act_decision(sess, cy, step, args)
+    else:
+        cy.feedback.append(f"[unknown tool] {tool!r} is not a valid tool")
+        cy.feedback_summary.append(f"unknown_tool({tool})")
+
+
+def decide(sess: Session, cy: Cycle) -> None:
+    """Decide: converse with the model for up to three steps."""
+    user_prompt = (
+        f"CYCLE: {sess.cycle}\n"
+        f"ENERGY_REMAINING: {cy.energy_pct:.1f}%\n"
+        f"FLAGS: {cy.flags_str}\n\n"
+        f"CURRENT STATE.md:\n{cy.state_text}\n\n"
+        "Inspect the world with fetch_world, update STATE.md with write_memory, and set your next wakeup interval."
+    )
+
+    cy.messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": user_prompt},
+    ]
+    cy.initial_messages = [dict(m) for m in cy.messages]
+
+    cy.next_wakeup = 300
+    cy.wrote_memory = False
+    cy.retried_write = False
+    cy.fetched_world = False
+    cy.set_wakeup_called = False
+    cy.cycle_tokens = 0
+    cy.tool_events = []
+    cy.feedback_summary = []
+    cy.feed_delta = "no_fetch"
+    cy.feed_deltas = {}
+    cy.llm_failed = False
+    cy.world_mode = ""
+    cy.accepted_state_content = None
+    cy.accepted_state_step_raw = None
+    cy.state_unchanged = False
+    cy.decision_record = None
+    cy.decision_recorded = False
+    cy.decision_rejections = 0
+    cy.narrative_written = False
+
+    cy.seen_endpoints = set()  # readings already returned to the model
+    cy.result_shown = False    # any fetch result (or error) returned to the model
+
+    for step in range(3):
+        try:
+            raw, used = call_llm(cy.messages)
+        except RuntimeError as e:
+            cy.llm_failed = True
+            log_telemetry({"cycle": sess.cycle, "step": step, "event": "LLM_CALL_FAILED", "error": str(e)[:300]})
+            break
+        account(sess, cy, used)
+        calls = parse_tool_calls(raw)
+        cy.tool_events.append({"step": step, "raw": raw, "parsed": calls})
+
+        if not calls:
+            is_echo = raw.lstrip().startswith(("CYCLE:", "ENERGY_REMAINING:", "FLAGS:"))
+            if step > 0 or is_echo:
+                log_telemetry({
+                    "cycle": sess.cycle,
+                    "step": step,
+                    "event": "PROMPT_ECHO_OR_NO_TOOL",
+                    "raw_preview": raw[:300],
+                })
+            break
+
+        # The model must see a reading before it acts on it. A reply that asks
+        # for a new reading was composed without it, so only its fetches run.
+        asks_for_new_reading = any(
+            call.get("tool") == "fetch_world" and _endpoint_of(call) not in cy.seen_endpoints
+            for call in calls
+        )
+        if asks_for_new_reading:
+            held = [call for call in calls if call.get("tool") != "fetch_world"]
+        elif not cy.result_shown:
+            held = [call for call in calls if call.get("tool") in ("set_next_wakeup", "record_decision")]
+        else:
+            held = []
+        run = [call for call in calls if call not in held]
+        cy.feedback = []
+        for call in run:
+            act(sess, cy, step, call, raw)
+
+        if held:
+            names = [str(c.get("tool")) for c in held]
+            cy.feedback.append(
+                f"NOT EXECUTED: {', '.join(names)}. Read the world first, then call these again."
+            )
+            cy.feedback_summary.append(f"deferred {','.join(names)}")
+            log_telemetry({"cycle": sess.cycle, "step": step, "event": "CALLS_DEFERRED", "tools": names})
+
+        cy.feedback.append(
+            "Respond ONLY with valid JSON tool call(s) (write_memory, set_next_wakeup, record_decision). "
+            "Do NOT repeat CURRENT STATE.md or CYCLE headers."
+        )
+        history = json.dumps(run) if held else raw
+        cy.messages.append({"role": "assistant", "content": history})
+        cy.messages.append({"role": "user", "content": "\n".join(cy.feedback)})
+
+        if cy.wrote_memory and cy.fetched_world and cy.set_wakeup_called:
+            break
+
+
+def record(sess: Session, cy: Cycle) -> None:
+    """Record: update the session, persist, and log the cycle."""
+    sess.tokens_used_today += cy.cycle_tokens
+    sess.prev_omission = not cy.wrote_memory and not cy.llm_failed
+    if sess.prev_omission:
+        log_telemetry({"cycle": sess.cycle, "event": "MEMORY_OMISSION"})
+
+    if cy.accepted_state_content is not None:
+        rationale = extract_rationale(cy.accepted_state_content)
+        log_narrative({
+            "cycle": sess.cycle,
+            "type": "cycle",
+            "rationale": rationale,
+            "state_sha256": sha256_text(cy.accepted_state_content),
+            "step_raw": cy.accepted_state_step_raw,
+        })
+        cy.narrative_written = True
+
+    if not cy.set_wakeup_called:
+        decision = "no_choice"
+    elif sess.prev_wakeup_sec is None:
+        decision = "first_choice"
+    elif cy.next_wakeup > sess.prev_wakeup_sec:
+        decision = "increased"
+    elif cy.next_wakeup < sess.prev_wakeup_sec:
+        decision = "decreased"
+    else:
+        decision = "held"
+
+    cy.meta.update({
+        "cycle": sess.cycle,
+        "stagnant_streak": cy.stagnant_streak,
+        "feeds": cy.feeds,
+        "recent": (cy.recent + [{
+            "cycle": sess.cycle,
+            "sleep_seconds": cy.next_wakeup,
+            "chosen_by_you": cy.set_wakeup_called,
+            "rationale": extract_rationale(cy.accepted_state_content)[:300] if cy.accepted_state_content else None,
+        }])[-3:],
+    })
+    _write_meta(cy.meta)
+
+    log_telemetry({
+        "cycle": sess.cycle,
+        "model": MODEL_NAME,
+        "tokens": cy.cycle_tokens,
+        "energy_pct": round(cy.energy_pct, 2),
+        "energy_budget": DAILY_TOKEN_BUDGET,
+        "tokens_used_today": sess.tokens_used_today,
+        "flags": cy.flags_str,
+        "prev_wakeup_sec": sess.prev_wakeup_sec,
+        "next_wakeup_sec": cy.next_wakeup,
+        "decision": decision,
+        "state_bytes_at_wake": cy.state_bytes_at_wake,
+        "state_bytes_after": cy.state_bytes_after,
+        "wrote_memory": cy.wrote_memory,
+        "fetched_world": cy.fetched_world,
+        "set_wakeup_called": cy.set_wakeup_called,
+        "corrupted_rollback": cy.corrupted,
+        "stagnant_streak": cy.stagnant_streak,
+        "feed_delta": cy.feed_delta,
+        "feed_deltas": cy.feed_deltas,
+        "llm_failed": cy.llm_failed,
+        "world_mode": cy.world_mode,
+        "scheduled_mode_switch": cy.schedule_switched_mode,
+        "decision_recorded": cy.decision_recorded,
+        "decision_record": cy.decision_record,
+        "state_unchanged": cy.state_unchanged,
+        "narrative_written": cy.narrative_written,
+        "introspection": False,
+        "feedback": cy.feedback_summary,
+        "messages": cy.initial_messages,
+        "steps": cy.tool_events,
+    })
+
+    sess.prev_wakeup_sec = cy.next_wakeup
+
+
+def run_cycle(sess: Session) -> None:
+    cy = begin_cycle(sess)
+    if cy.is_introspection:
+        introspect(sess, cy)
+        return
+    decide(sess, cy)
+    record(sess, cy)
+    time.sleep(cy.next_wakeup)
+
+
+def main() -> None:
+    day = datetime.now(timezone.utc).date()
+    sess = Session(
+        cycle=load_last_cycle(),
+        day_bucket=day,
+        tokens_used_today=load_budget(day),
+        prev_omission=False,
+        prev_wakeup_sec=None,
+        mode_schedule=parse_mode_schedule(MODE_SCHEDULE),
+    )
+    while True:
+        run_cycle(sess)
 
 
 if __name__ == "__main__":

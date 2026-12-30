@@ -17,6 +17,11 @@ def events(tmp_path):
     return [json.loads(x) for x in (tmp_path / "t.jsonl").read_text().splitlines()]
 
 
+def test_prompt_defines_waking(monkeypatch, tmp_path):
+    _, _, prompts, _ = run_cycle(monkeypatch, tmp_path, GOOD)
+    assert "not running between wakes" in prompts[0][0]["content"]
+
+
 def test_streaks_are_kept_per_endpoint(monkeypatch, tmp_path):
     weather = {"tool": "fetch_world", "args": {"endpoint": "/weather"}}
     for _ in range(2):

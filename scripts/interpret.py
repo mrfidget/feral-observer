@@ -2,7 +2,7 @@
 """Interpret feral-observer telemetry into a plain-English behavioral report.
 
 Usage:
-    python3 interpret.py [telemetry.jsonl] [STATE.log]
+    python3 scripts/interpret.py [telemetry.jsonl] [STATE.log]
 
 Defaults: data/state/telemetry.jsonl and data/state/STATE.log
 Reads data/state/NARRATIVE.jsonl and data/state/decisions.jsonl alongside
