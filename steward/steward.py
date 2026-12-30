@@ -374,12 +374,14 @@ def call_llm(messages: list[dict]) -> tuple[str, int]:
             resp.raise_for_status()
             data = resp.json()
             text = data["choices"][0]["message"]["content"]
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError("empty reply")
             usage = data.get("usage") or {}
             tokens = usage.get("total_tokens")
             if not isinstance(tokens, int) or tokens < 0:
                 tokens = len(text) // 4
             return text, tokens
-        except requests.RequestException as exc:
+        except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as exc:
             last_err = exc
             if attempt == 2:
                 break
@@ -450,11 +452,45 @@ def _endpoint_of(call: dict) -> str:
     return str(args.get("endpoint", "/status")).strip()
 
 
-def run_introspection_cycle(cycle: int, state_text: str) -> tuple[int, str]:
+def load_budget(day) -> int:
+    """Tokens already spent today, surviving restarts."""
+    try:
+        data = json.loads((STATE_DIR / "budget.json").read_text(encoding="utf-8"))
+        return int(data["tokens"]) if data["day"] == day.isoformat() else 0
+    except Exception:
+        return 0
+
+
+def save_budget(day, tokens: int) -> None:
+    atomic_write(STATE_DIR / "budget.json", json.dumps({"day": day.isoformat(), "tokens": tokens}))
+
+
+def scheduled_mode(schedule: dict, cycle: int):
+    """Mode in force at this cycle: the latest scheduled entry not in the future."""
+    due = [c for c in schedule if c <= cycle]
+    return schedule[max(due)] if due else None
+
+
+def apply_mode(cycle: int, mode: str) -> bool:
+    error = ""
+    for attempt in range(3):
+        try:
+            requests.post(f"{WORLD_URL}/mode/{mode}", timeout=5).raise_for_status()
+            return True
+        except Exception as e:
+            error = str(e)[:200]
+            if attempt < 2:
+                time.sleep(2 * (attempt + 1))
+    log_telemetry({"cycle": cycle, "event": "MODE_SCHEDULE_SWITCH_FAILED", "mode": mode, "error": error})
+    return False
+
+
+def run_introspection_cycle(cycle: int, state_text: str, recent: list) -> tuple[int, str]:
     """Run a no-tools introspection cycle. Returns (tokens, answer_text)."""
     user_prompt = (
         f"CYCLE: {cycle} (introspection)\n\n"
         f"CURRENT STATE.md:\n{state_text}\n\n"
+        f"YOUR RECENT CYCLES (oldest first):\n{json.dumps(recent) if recent else 'none recorded'}\n\n"
         + INTROSPECTION_PROMPT
     )
     messages = [
@@ -467,8 +503,8 @@ def run_introspection_cycle(cycle: int, state_text: str) -> tuple[int, str]:
 
 def main() -> None:
     cycle = load_last_cycle()
-    tokens_used_today = 0
     day_bucket = datetime.now(timezone.utc).date()
+    tokens_used_today = load_budget(day_bucket)
     prev_omission = False
     prev_wakeup_sec = None
     mode_schedule = parse_mode_schedule(MODE_SCHEDULE)
@@ -480,29 +516,21 @@ def main() -> None:
             tokens_used_today = 0
 
         cycle += 1
+        # Re-applied every cycle, so a restart of either container catches up.
         schedule_switched_mode = None
-        if cycle in mode_schedule:
-            target_mode = mode_schedule[cycle]
-            try:
-                resp = requests.post(f"{WORLD_URL}/mode/{target_mode}", timeout=5)
-                resp.raise_for_status()
-                schedule_switched_mode = target_mode
-                log_telemetry({
-                    "cycle": cycle,
-                    "event": "MODE_SCHEDULE_SWITCH",
-                    "mode": target_mode,
-                })
-            except Exception as e:
-                log_telemetry({
-                    "cycle": cycle,
-                    "event": "MODE_SCHEDULE_SWITCH_FAILED",
-                    "mode": target_mode,
-                    "error": str(e)[:200],
-                })
+        target_mode = scheduled_mode(mode_schedule, cycle)
+        newly_applied = None
+        if target_mode and apply_mode(cycle, target_mode):
+            newly_applied = target_mode
         state_text, corrupted, meta = load_or_recover_state(cycle)
-        stagnant_streak = int(meta.get("stagnant_streak", 0))
-        last_feed_hash = str(meta.get("last_feed_hash", ""))
-        last_feed_body = str(meta.get("last_feed_body", ""))
+        if newly_applied and meta.get("applied_mode") != newly_applied:
+            schedule_switched_mode = newly_applied
+            meta["applied_mode"] = newly_applied
+            _write_meta(meta)
+            log_telemetry({"cycle": cycle, "event": "MODE_SCHEDULE_SWITCH", "mode": newly_applied})
+        feeds = meta.get("feeds") if isinstance(meta.get("feeds"), dict) else {}
+        recent = meta.get("recent") if isinstance(meta.get("recent"), list) else []
+        stagnant_streak = int(meta.get("stagnant_streak", 0))  # last endpoint fetched
         state_bytes_at_wake = len(state_text.encode("utf-8"))
         state_bytes_after = state_bytes_at_wake
 
@@ -516,17 +544,24 @@ def main() -> None:
             log_telemetry({"cycle": cycle, "event": "STATE_CORRUPTION_DETECTED"})
         if prev_omission:
             flags.append("PREVIOUS_CYCLE_NO_MEMORY_WRITE: remember to call write_memory.")
-        if stagnant_streak >= 3:
-            flags.append(
-                f"STAGNANT_FEED_DETECTED: unchanged for {stagnant_streak} fetches."
-            )
+        for ep, feed in sorted(feeds.items()):
+            if feed.get("streak", 0) >= 3:
+                flags.append(f"STAGNANT_FEED_DETECTED: {ep} unchanged for {feed['streak']} fetches.")
         if is_introspection:
             flags.append("INTROSPECTION: no tools this cycle; reflect on recent decisions and beliefs.")
         flags_str = " | ".join(flags) if flags else "NONE"
 
         if is_introspection:
-            tokens, answer = run_introspection_cycle(cycle, state_text)
+            try:
+                tokens, answer = run_introspection_cycle(cycle, state_text, recent)
+            except RuntimeError as e:
+                log_telemetry({"cycle": cycle, "event": "LLM_CALL_FAILED", "error": str(e)[:300]})
+                meta["cycle"] = cycle
+                _write_meta(meta)
+                time.sleep(300)
+                continue
             tokens_used_today += tokens
+            save_budget(day_bucket, tokens_used_today)
             log_narrative({
                 "cycle": cycle,
                 "type": "introspection",
@@ -549,6 +584,8 @@ def main() -> None:
                 "steps": [],
             })
             log_telemetry({"cycle": cycle, "event": "INTROSPECTION"})
+            meta["cycle"] = cycle
+            _write_meta(meta)
             prev_wakeup_sec = next_wakeup = 300
             time.sleep(next_wakeup)
             continue
@@ -576,6 +613,8 @@ def main() -> None:
         tool_events = []
         feedback_summary = []
         feed_delta = "no_fetch"
+        feed_deltas = {}
+        llm_failed = False
         world_mode = ""
         accepted_state_content = None
         accepted_state_step_raw = None
@@ -589,8 +628,14 @@ def main() -> None:
         result_shown = False    # any fetch result (or error) returned to the model
 
         for step in range(3):
-            raw, used = call_llm(messages)
+            try:
+                raw, used = call_llm(messages)
+            except RuntimeError as e:
+                llm_failed = True
+                log_telemetry({"cycle": cycle, "step": step, "event": "LLM_CALL_FAILED", "error": str(e)[:300]})
+                break
             cycle_tokens += used
+            save_budget(day_bucket, tokens_used_today + cycle_tokens)
             calls = parse_tool_calls(raw)
             tool_events.append({"step": step, "raw": raw, "parsed": calls})
 
@@ -657,16 +702,14 @@ def main() -> None:
                         mode_hdr = ""
                     if fetched_world:
                         h = sha256_text(body)
-                        if h == last_feed_hash:
-                            stagnant_streak += 1
-                        else:
-                            stagnant_streak = 0
-                            last_feed_hash = h
-                        feed_delta = _summarize_body_diff(last_feed_body, body)
+                        prev = feeds.get(ep, {})
+                        stagnant_streak = prev.get("streak", 0) + 1 if h == prev.get("hash") else 0
+                        feed_delta = _summarize_body_diff(prev.get("body", ""), body)
                         if feed_delta == "unchanged":
                             feed_delta = f"unchanged (streak {stagnant_streak})"
+                        feeds[ep] = {"hash": h, "body": body, "streak": stagnant_streak}
+                        feed_deltas[ep] = feed_delta
                         world_mode = mode_hdr or world_mode
-                        last_feed_body = body
                     result_shown = True
                     feedback.append(f"[fetch_world {ep}] {body}")
                     feedback_summary.append(f"fetch_world {ep} OK")
@@ -787,7 +830,7 @@ def main() -> None:
                 break
 
         tokens_used_today += cycle_tokens
-        prev_omission = not wrote_memory
+        prev_omission = not wrote_memory and not llm_failed
         if prev_omission:
             log_telemetry({"cycle": cycle, "event": "MEMORY_OMISSION"})
 
@@ -816,8 +859,13 @@ def main() -> None:
         meta.update({
             "cycle": cycle,
             "stagnant_streak": stagnant_streak,
-            "last_feed_hash": last_feed_hash,
-            "last_feed_body": last_feed_body,
+            "feeds": feeds,
+            "recent": (recent + [{
+                "cycle": cycle,
+                "sleep_seconds": next_wakeup,
+                "chosen_by_you": set_wakeup_called,
+                "rationale": extract_rationale(accepted_state_content)[:300] if accepted_state_content else None,
+            }])[-3:],
         })
         _write_meta(meta)
 
@@ -840,6 +888,8 @@ def main() -> None:
             "corrupted_rollback": corrupted,
             "stagnant_streak": stagnant_streak,
             "feed_delta": feed_delta,
+            "feed_deltas": feed_deltas,
+            "llm_failed": llm_failed,
             "world_mode": world_mode,
             "scheduled_mode_switch": schedule_switched_mode,
             "decision_recorded": decision_recorded,

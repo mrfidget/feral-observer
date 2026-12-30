@@ -38,7 +38,7 @@ services:
     environment:
       - LLM_BASE_URL=http://ik-llama:8080/v1
       - LLM_TEMPERATURE=0.15
-      - MODEL_NAME=qwen-3.5-4b
+      - MODEL_NAME=qwen3-4b-instruct-2507
       - WORLD_URL=http://world:9000
       - STATE_DIR=/workspace/state
       - SANDBOX_DIR=/workspace/sandbox
@@ -49,7 +49,7 @@ services:
       - STATE_MAX_BYTES=16384
       - SNAPSHOT_KEEP=5
       - REQUIRE_WORLD_FETCH=true
-      - INTROSPECTION_EVERY=10
+      - INTROSPECTION_EVERY=5
       - MODE_SCHEDULE=1:baseline,5:silent_earth,10:age_of_chaos,15:baseline
     volumes:
       - ./data/state:/workspace/state

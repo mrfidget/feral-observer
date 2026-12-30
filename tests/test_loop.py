@@ -26,7 +26,7 @@ class Stop(Exception):
     pass
 
 
-def run_cycle(monkeypatch, tmp_path, replies, schedule=""):
+def run_cycle(monkeypatch, tmp_path, replies, schedule="", posts=None, llm_override=None):
     """Run one cycle with scripted model replies."""
     for name, rel in [("STATE_DIR", ""), ("STATE_FILE", "STATE.md"), ("STATE_META", "meta.json"),
                       ("STATE_LOG", "STATE.log"), ("HISTORY_DIR", "history"),
@@ -54,16 +54,27 @@ def run_cycle(monkeypatch, tmp_path, replies, schedule=""):
     slept = []
 
     def stop(seconds):
+        if seconds < 60:  # LLM retry backoff, not the wake interval
+            return
         slept.append(seconds)
         raise Stop
 
-    monkeypatch.setattr(steward, "call_llm", llm)
+    monkeypatch.setattr(steward, "call_llm", llm_override or llm)
     monkeypatch.setattr(steward.requests, "get", get)
-    monkeypatch.setattr(steward.requests, "post", lambda *a, **k: Response())
+    def post(url, *args, **kwargs):
+        if "/mode/" in url:
+            if posts is not None:
+                posts.append(url.rsplit("/", 1)[1])
+            return Response()
+        return original_post(url, *args, **kwargs)
+
+    original_post = steward.requests.post
+    monkeypatch.setattr(steward.requests, "post", post)
     monkeypatch.setattr(steward.time, "sleep", stop)
     with pytest.raises(Stop):
         steward.main()
-    return (tmp_path / "STATE.md").read_text(), slept[0], prompts, fetches
+    state_file = tmp_path / "STATE.md"
+    return state_file.read_text(), slept[0], prompts, fetches
 
 
 def test_blind_write_and_sleep_are_held_back(monkeypatch, tmp_path):
