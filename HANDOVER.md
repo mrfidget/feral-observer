@@ -25,6 +25,5 @@ Treat behavioural conclusions from the runs before the ordering fix as unreliabl
 ## Known gaps
 - The world is static or independent noise, so there is little to learn.
 - Energy, probing and sleeping have no consequences.
-- The model sees only its own memory, not earlier readings or intervals.
-- No scripted baseline, success measure or repeated runs.
+- No repeated runs yet. History context, measures and a scripted baseline exist but have no results.
 - Some model paths in `llama-swap.yaml` end in `.guff`; check the real filenames.

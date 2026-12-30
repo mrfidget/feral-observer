@@ -19,6 +19,11 @@ Read `FINDINGS.md` before changing anything. It lists known defects that affect 
 
 In `steward.py`, one cycle is `begin_cycle` (observe), `decide`, `act`, `account`, `record`; `introspect` replaces decide and record on reflection cycles. State lasting across cycles is in `Session`, per-cycle state in `Cycle`.
 
+## Measuring runs
+- `python3 scripts/measure.py data/state/telemetry.jsonl [more.jsonl ...]` compares runs.
+- `python3 scripts/baseline.py --out baseline.jsonl --seed 1` makes a scripted, non-LLM run instantly from `world.py`.
+- `HISTORY_CONTEXT=0` hides earlier readings and intervals from the model. It is a separate experimental condition.
+
 ## Commands
 From the repo root:
 
@@ -52,7 +57,7 @@ Models go in `./models/`. `MODEL_NAME` must match a key in `llama-swap.yaml`. Bi
 - Runs are only comparable within the same prompt and harness version.
 
 ## Priorities
-1. Give the model previous readings and sleep history; define success measures; add a scripted baseline.
+1. Run with `HISTORY_CONTEXT` on and off, several times each, and compare with the scripted baseline.
 2. Build a seeded world simulator with hidden ground truth and subtle anomalies.
 3. Give energy and sleep real consequences (propose the rules first).
 4. Ablations, repeated runs and native tool calling.

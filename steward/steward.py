@@ -18,6 +18,9 @@ SANDBOX_DIR = Path(os.getenv("SANDBOX_DIR", "/workspace/sandbox"))
 DAILY_TOKEN_BUDGET = int(os.getenv("DAILY_TOKEN_BUDGET", "20000"))
 MIN_WAKE_SEC = int(os.getenv("MIN_WAKE_SEC", "60"))
 MAX_WAKE_SEC = int(os.getenv("MAX_WAKE_SEC", "3600"))
+# Show the model its earlier readings and sleep intervals. "0" turns it off.
+HISTORY_CONTEXT = os.getenv("HISTORY_CONTEXT", "1") == "1"
+HISTORY_READING_CHARS = 300
 STATE_MIN_BYTES = int(os.getenv("STATE_MIN_BYTES", "100"))
 STATE_MAX_BYTES = int(os.getenv("STATE_MAX_BYTES", "16384"))
 SNAPSHOT_KEEP = int(os.getenv("SNAPSHOT_KEEP", "5"))
@@ -566,7 +569,7 @@ def begin_cycle(sess: Session) -> Cycle:
 def introspect(sess: Session, cy: Cycle) -> None:
     """A no-tools reflection cycle, including its sleep."""
     try:
-        tokens, answer = run_introspection_cycle(sess.cycle, cy.state_text, cy.recent)
+        tokens, answer = run_introspection_cycle(sess.cycle, cy.state_text, cy.recent[-3:])
     except RuntimeError as e:
         log_telemetry({"cycle": sess.cycle, "event": "LLM_CALL_FAILED", "error": str(e)[:300]})
         cy.meta["cycle"] = sess.cycle
@@ -640,9 +643,12 @@ def act_fetch(sess: Session, cy: Cycle, step: int, args: dict) -> None:
             cy.feed_delta = f"unchanged (streak {cy.stagnant_streak})"
         cy.feeds[ep] = {"hash": h, "body": body, "streak": cy.stagnant_streak}
         cy.feed_deltas[ep] = cy.feed_delta
+        cy.readings[ep] = body[:500]
         cy.world_mode = mode_hdr or cy.world_mode
     cy.result_shown = True
     cy.feedback.append(f"[fetch_world {ep}] {body}")
+    if HISTORY_CONTEXT and ep in cy.readings:
+        cy.feedback.append(f"[change since your last {ep} reading] {cy.feed_deltas[ep]}")
     cy.feedback_summary.append(f"fetch_world {ep} OK")
 
 
@@ -761,12 +767,28 @@ def act(sess: Session, cy: Cycle, step: int, call: dict, raw: str) -> None:
         cy.feedback_summary.append(f"unknown_tool({tool})")
 
 
+def history_block(cy: Cycle) -> str:
+    """Earlier readings and intervals, size-limited to suit a small context."""
+    if not HISTORY_CONTEXT:
+        return ""
+    lines = [f"{ep}: {feed.get('body', '')[:HISTORY_READING_CHARS]}"
+             for ep, feed in sorted(cy.feeds.items()) if ep in VALID_ENDPOINTS]
+    sleeps = [r.get("sleep_seconds") for r in cy.recent]
+    last = cy.meta.get("last_wake_at")
+    out = "YOUR LAST READINGS (may be out of date):\n" + ("\n".join(lines) or "none yet") + "\n"
+    out += f"YOUR RECENT SLEEP INTERVALS (seconds, oldest first): {sleeps or 'none yet'}\n"
+    if last:
+        out += f"SECONDS SINCE YOUR LAST WAKE: {int(time.time() - last)}\n"
+    return out + "\n"
+
+
 def decide(sess: Session, cy: Cycle) -> None:
     """Decide: converse with the model for up to three steps."""
     user_prompt = (
         f"CYCLE: {sess.cycle}\n"
         f"ENERGY_REMAINING: {cy.energy_pct:.1f}%\n"
         f"FLAGS: {cy.flags_str}\n\n"
+        + history_block(cy) +
         f"CURRENT STATE.md:\n{cy.state_text}\n\n"
         "Inspect the world with fetch_world, update STATE.md with write_memory, and set your next wakeup interval."
     )
@@ -797,6 +819,7 @@ def decide(sess: Session, cy: Cycle) -> None:
     cy.decision_rejections = 0
     cy.narrative_written = False
 
+    cy.readings = {}
     cy.seen_endpoints = set()  # readings already returned to the model
     cy.result_shown = False    # any fetch result (or error) returned to the model
 
@@ -897,7 +920,8 @@ def record(sess: Session, cy: Cycle) -> None:
             "sleep_seconds": cy.next_wakeup,
             "chosen_by_you": cy.set_wakeup_called,
             "rationale": extract_rationale(cy.accepted_state_content)[:300] if cy.accepted_state_content else None,
-        }])[-3:],
+        }])[-5:],
+        "last_wake_at": time.time(),
     })
     _write_meta(cy.meta)
 
@@ -930,6 +954,9 @@ def record(sess: Session, cy: Cycle) -> None:
         "narrative_written": cy.narrative_written,
         "introspection": False,
         "feedback": cy.feedback_summary,
+        "readings": cy.readings,
+        "memory": cy.accepted_state_content,
+        "history_context": HISTORY_CONTEXT,
         "messages": cy.initial_messages,
         "steps": cy.tool_events,
     })
