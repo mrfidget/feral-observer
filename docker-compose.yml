@@ -18,7 +18,8 @@ services:
     build: ./world
     container_name: feral-world
     environment:
-      - WORLD_MODE=baseline   # baseline | silent_earth | age_of_chaos
+      - WORLD_SEED=${WORLD_SEED:-1}
+      - WORLD_SPEED=${WORLD_SPEED:-6}
     networks:
       - habitat
     deploy:
@@ -42,7 +43,7 @@ services:
       - WORLD_URL=http://world:9000
       - STATE_DIR=/workspace/state
       - SANDBOX_DIR=/workspace/sandbox
-      - DAILY_TOKEN_BUDGET=20000
+      - DAILY_TOKEN_BUDGET=100000
       - MIN_WAKE_SEC=60
       - MAX_WAKE_SEC=3600
       - STATE_MIN_BYTES=100
@@ -51,7 +52,9 @@ services:
       - REQUIRE_WORLD_FETCH=true
       - INTROSPECTION_EVERY=5
       - HISTORY_CONTEXT=1
-      - MODE_SCHEDULE=1:baseline,5:silent_earth,10:age_of_chaos,15:baseline
+      - WORLD_SEED=${WORLD_SEED:-1}
+      - WORLD_SPEED=${WORLD_SPEED:-6}
+      - RUN_DAYS=3
     volumes:
       - ./data/state:/workspace/state
       - ./data/sandbox:/workspace/sandbox

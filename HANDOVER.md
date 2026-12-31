@@ -7,8 +7,8 @@ A small quantised model runs in a contained, resource-limited loop. The question
 
 ## Current setup
 - Model: `qwen3-4b-instruct-2507` (Qwen3-4B-Instruct-2507, Q4_K_M), temperature 0.15.
-- Schedule: baseline at cycle 1, Silent Earth at 5, Age of Chaos at 10, baseline at 15. Introspection every 5 cycles.
-- Budget: 20,000 tokens per UTC day, stored in `data/state/budget.json`. Running out has no effect yet.
+- World: seeded simulator, 6× speed, 3 world days per run. Events: brief RF bursts, a gradual noise rise, a silent period and a cascading fault.
+- Budget: 100,000 tokens per world day, stored in `data/state/budget.json`. Running out has no effect yet.
 - Maximum of three model calls per cycle. A request for a new reading runs before any write or sleep.
 
 ## History of runs
@@ -23,7 +23,7 @@ A small quantised model runs in a contained, resource-limited loop. The question
 Treat behavioural conclusions from the runs before the ordering fix as unreliable.
 
 ## Known gaps
-- The world is static or independent noise, so there is little to learn.
+- The simulator has not yet been run with a real model.
 - Energy, probing and sleeping have no consequences.
 - No repeated runs yet. History context, measures and a scripted baseline exist but have no results.
 - Some model paths in `llama-swap.yaml` end in `.guff`; check the real filenames.

@@ -29,4 +29,4 @@ mkdir -p data/state data/sandbox
 sudo chown -R 1000:1000 data/state data/sandbox
 ```
 
-```docker compose exec world python -c "import urllib.request; print(urllib.request.urlopen(urllib.request.Request('http://localhost:9000/mode/silent_earth', method='POST')).read().decode())" # or age_of_chaos, or baseline```
+The world is a seeded simulator (`world/sim.py`) with its own clock: `WORLD_SEED` (default 1), `WORLD_SPEED` (default 6) and `RUN_DAYS` (3, about 12 real hours). Events are hidden from the model. Example: `WORLD_SEED=2 docker compose up -d --build`.

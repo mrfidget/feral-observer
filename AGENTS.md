@@ -10,7 +10,7 @@ Read `FINDINGS.md` before changing anything. It lists known defects that affect 
 |---|---|
 | `steward/steward.py` | Controller: prompt, tool loop, validation, memory, telemetry, sleep |
 | `steward/requirements.txt` | Runtime dependency (`requests`) |
-| `world/world.py` | HTTP world: `/status`, `/weather`, `/news`, `/rf`; `POST /mode/<name>` |
+| `world/sim.py`, `world.py` | Seeded timeline and its HTTP front end: `/status`, `/weather`, `/news`, `/rf`; `POST /epoch/<t>` |
 | `config/llama-swap.yaml` | Model definitions |
 | `docker-compose.yml` | Services `ik-llama`, `world`, `steward`; configuration through env vars |
 | `scripts/interpret.py`, `summarize.py` | Analysis scripts, run from the repo root |
@@ -21,7 +21,7 @@ In `steward.py`, one cycle is `begin_cycle` (observe), `decide`, `act`, `account
 
 ## Measuring runs
 - `python3 scripts/measure.py data/state/telemetry.jsonl [more.jsonl ...]` compares runs.
-- `python3 scripts/baseline.py --out baseline.jsonl --seed 1` makes a scripted, non-LLM run instantly from `world.py`.
+- `python3 scripts/baseline.py --seed 1` makes a scripted, non-LLM run instantly from the same timeline.
 - `HISTORY_CONTEXT=0` hides earlier readings and intervals from the model. It is a separate experimental condition.
 
 ## Commands
@@ -31,7 +31,7 @@ From the repo root:
 - Start: `docker compose up -d --build`
 - Telemetry: `tail -f data/state/telemetry.jsonl`
 - Report: `python3 scripts/interpret.py`
-- Change world mode: run a `POST http://localhost:9000/mode/<mode>` inside the `world` container (see `README.md`). Modes: `baseline`, `silent_earth`, `age_of_chaos`.
+- The world is a seeded simulator (`world/sim.py`) with its own clock: `WORLD_SEED` (default 1), `WORLD_SPEED` (default 6) and `RUN_DAYS` (3, about 12 real hours). Events are hidden from the model. Example: `WORLD_SEED=2 docker compose up -d --build`.
 
 Models go in `./models/`. `MODEL_NAME` must match a key in `llama-swap.yaml`. Bind mounts `data/state` and `data/sandbox` must be owned by UID 1000.
 
@@ -48,16 +48,17 @@ Models go in `./models/`. `MODEL_NAME` must match a key in `llama-swap.yaml`. Bi
 - Ask before changing the system prompt, flags, world behaviour, temperature or model settings. These change the experiment, not only the code.
 - State which earlier runs a change makes non-comparable.
 - Keep changes small and separate. Fix one defect at a time, with a test that fails without the fix.
-- Don't start a run or switch modes on a live stack without asking.
+- Don't start, stop or rebuild a live run without asking.
 - Report model behaviour and harness bugs separately. Don't claim more than the data shows.
 
 ## Current state (30 December 2026)
 - Done: write ordering, leak and hint removal, per-endpoint stagnation, persisted budget, LLM failure handling, schedule catch-up, introspection context, `main()` split, wake definition in the prompt.
-- Compose currently sets `INTROSPECTION_EVERY=5` and switches modes at cycles 1, 5, 10 and 15.
+- The simulator replaces the old world modes and `MODE_SCHEDULE`. The token budget (100,000) renews each world day. Scoring is keyword-based on `## Anomalies`.
+- Not yet built: energy consequences, a send tool and `/token` test, precursor and false-lead events.
 - Runs are only comparable within the same prompt and harness version.
 
 ## Priorities
 1. Run with `HISTORY_CONTEXT` on and off, several times each, and compare with the scripted baseline.
-2. Build a seeded world simulator with hidden ground truth and subtle anomalies.
+2. Calibrate the simulator with real runs on seeds 1–3: token use, truncation, difficulty.
 3. Give energy and sleep real consequences (propose the rules first).
 4. Ablations, repeated runs and native tool calling.

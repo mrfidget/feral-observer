@@ -1,6 +1,5 @@
 """Stagnation, budget, LLM failure, schedule catch-up and introspection context."""
 import json
-from datetime import datetime, timezone
 
 import requests
 
@@ -33,7 +32,7 @@ def test_streaks_are_kept_per_endpoint(monkeypatch, tmp_path):
 def test_budget_survives_restart(monkeypatch, tmp_path):
     run_cycle(monkeypatch, tmp_path, GOOD)
     run_cycle(monkeypatch, tmp_path, GOOD)
-    assert steward.load_budget(datetime.now(timezone.utc).date()) == 40
+    assert steward.load_budget(0) == 40
 
 
 def test_failed_llm_call_does_not_crash(monkeypatch, tmp_path):
@@ -55,11 +54,13 @@ def test_failed_llm_call_does_not_crash(monkeypatch, tmp_path):
     assert any(e.get("event") == "LLM_CALL_FAILED" for e in events(tmp_path))
 
 
-def test_missed_schedule_entry_is_applied(monkeypatch, tmp_path):
-    (tmp_path / "meta.json").write_text(json.dumps({"cycle": 7}))
-    posts = []
-    run_cycle(monkeypatch, tmp_path, GOOD, schedule="1:baseline,5:silent_earth", posts=posts)
-    assert posts == ["silent_earth"]
+def test_budget_renews_each_world_day(monkeypatch, tmp_path):
+    run_cycle(monkeypatch, tmp_path, GOOD)
+    saved = meta(tmp_path)
+    saved["world_epoch"] -= 86400 / steward.WORLD_SPEED
+    (tmp_path / "meta.json").write_text(json.dumps(saved))
+    run_cycle(monkeypatch, tmp_path, GOOD)
+    assert steward.load_budget(1) == 20
 
 
 def test_introspection_is_given_recent_cycles(monkeypatch, tmp_path):

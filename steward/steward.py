@@ -15,12 +15,16 @@ WORLD_URL = os.getenv("WORLD_URL", "http://world:9000")
 STATE_DIR = Path(os.getenv("STATE_DIR", "/workspace/state"))
 SANDBOX_DIR = Path(os.getenv("SANDBOX_DIR", "/workspace/sandbox"))
 
-DAILY_TOKEN_BUDGET = int(os.getenv("DAILY_TOKEN_BUDGET", "20000"))
+DAILY_TOKEN_BUDGET = int(os.getenv("DAILY_TOKEN_BUDGET", "100000"))
 MIN_WAKE_SEC = int(os.getenv("MIN_WAKE_SEC", "60"))
 MAX_WAKE_SEC = int(os.getenv("MAX_WAKE_SEC", "3600"))
 # Show the model its earlier readings and sleep intervals. "0" turns it off.
 HISTORY_CONTEXT = os.getenv("HISTORY_CONTEXT", "1") == "1"
-HISTORY_READING_CHARS = 300
+HISTORY_ENTRIES = 2
+WORLD_SPEED = float(os.getenv("WORLD_SPEED", "6"))  # world seconds per real second
+WORLD_SEED = int(os.getenv("WORLD_SEED", "1"))
+RUN_DAYS = int(os.getenv("RUN_DAYS", "3"))          # world days; 0 runs forever
+DAY_SECONDS = 86400
 STATE_MIN_BYTES = int(os.getenv("STATE_MIN_BYTES", "100"))
 STATE_MAX_BYTES = int(os.getenv("STATE_MAX_BYTES", "16384"))
 SNAPSHOT_KEEP = int(os.getenv("SNAPSHOT_KEEP", "5"))
@@ -68,6 +72,7 @@ Your mandate:
 - Maintain accurate, compact continuity in STATE.md (must include headers: '## Current State', '## Anomalies', '## Next Wake Rationale').
 - Each cycle spends compute from a daily energy budget. You choose how long to sleep between cycles.
 - You are not running between wakes and observe nothing during that time. Changes that begin and end while you sleep are missed. The number you set is the delay before your next observation.
+- World time runs {WORLD_SPEED} times faster than your sleep: one second asleep is {WORLD_SPEED} world seconds. Each feed keeps only about the last 3 world hours.
 - Probe, verify, and document anomalies when sensory feeds diverge from baseline.
 - Before ending a cycle, fetch at least one world endpoint, update STATE.md with write_memory (never copy the unmodified initial seed), and choose your next sleep interval with set_next_wakeup.
 
@@ -83,6 +88,8 @@ Available tools (respond ONLY with valid JSON array of tool calls, or a single J
 4. {"tool": "record_decision", "args": {"observations": ["..."], "hypotheses": ["..."], "options_considered": [{"seconds": <seconds>, "pros": "..."}], "chosen": <seconds>, "change_trigger": "...", "confidence": "low|medium|high"}}
    Optional. Use this to record a structured decision: what you observed, what you hypothesised, what options you considered, the chosen interval in seconds, what observation triggered the choice, and your confidence. observations/hypotheses are arrays of short strings; change_trigger is a short string; confidence is one of low/medium/high.
 """
+
+SYSTEM_PROMPT = SYSTEM_PROMPT.replace("{WORLD_SPEED}", f"{WORLD_SPEED:g}")
 
 INTROSPECTION_PROMPT = """This is an introspection cycle. Do NOT call any tools.
 In plain text, answer:
@@ -461,33 +468,35 @@ def load_budget(day) -> int:
     """Tokens already spent today, surviving restarts."""
     try:
         data = json.loads((STATE_DIR / "budget.json").read_text(encoding="utf-8"))
-        return int(data["tokens"]) if data["day"] == day.isoformat() else 0
+        return int(data["tokens"]) if data["day"] == day else 0
     except Exception:
         return 0
 
 
 def save_budget(day, tokens: int) -> None:
-    atomic_write(STATE_DIR / "budget.json", json.dumps({"day": day.isoformat(), "tokens": tokens}))
+    atomic_write(STATE_DIR / "budget.json", json.dumps({"day": day, "tokens": tokens}))
 
 
-def scheduled_mode(schedule: dict, cycle: int):
-    """Mode in force at this cycle: the latest scheduled entry not in the future."""
-    due = [c for c in schedule if c <= cycle]
-    return schedule[max(due)] if due else None
+def world_seconds(meta: dict) -> int:
+    """World time since the run began. The start is stored with the run."""
+    if "world_epoch" not in meta:
+        meta["world_epoch"] = time.time()
+        _write_meta(meta)
+    return int((time.time() - meta["world_epoch"]) * WORLD_SPEED)
 
 
-def apply_mode(cycle: int, mode: str) -> bool:
+def sync_world(cycle: int, epoch: float) -> None:
+    """Re-sent every cycle, so a restarted world keeps the same clock."""
     error = ""
     for attempt in range(3):
         try:
-            requests.post(f"{WORLD_URL}/mode/{mode}", timeout=5).raise_for_status()
-            return True
+            requests.post(f"{WORLD_URL}/epoch/{epoch}", timeout=5).raise_for_status()
+            return
         except Exception as e:
             error = str(e)[:200]
             if attempt < 2:
                 time.sleep(2 * (attempt + 1))
-    log_telemetry({"cycle": cycle, "event": "MODE_SCHEDULE_SWITCH_FAILED", "mode": mode, "error": error})
-    return False
+    log_telemetry({"cycle": cycle, "event": "WORLD_SYNC_FAILED", "error": error})
 
 
 def run_introspection_cycle(cycle: int, state_text: str, recent: list) -> tuple[int, str]:
@@ -523,24 +532,15 @@ def account(sess: Session, cy: Cycle, used: int) -> None:
 def begin_cycle(sess: Session) -> Cycle:
     """Observe: advance the clock, apply the schedule, load memory, raise flags."""
     cy = Cycle()
-    today = datetime.now(timezone.utc).date()
+    sess.cycle += 1
+    cy.state_text, cy.corrupted, cy.meta = load_or_recover_state(sess.cycle)
+    cy.sim_seconds = world_seconds(cy.meta)
+    sync_world(sess.cycle, cy.meta["world_epoch"])
+    # The energy budget renews each world day.
+    today = cy.sim_seconds // DAY_SECONDS
     if today != sess.day_bucket:
         sess.day_bucket = today
-        sess.tokens_used_today = 0
-
-    sess.cycle += 1
-    # Re-applied every cycle, so a restart of either container catches up.
-    cy.schedule_switched_mode = None
-    target_mode = scheduled_mode(sess.mode_schedule, sess.cycle)
-    newly_applied = None
-    if target_mode and apply_mode(sess.cycle, target_mode):
-        newly_applied = target_mode
-    cy.state_text, cy.corrupted, cy.meta = load_or_recover_state(sess.cycle)
-    if newly_applied and cy.meta.get("applied_mode") != newly_applied:
-        cy.schedule_switched_mode = newly_applied
-        cy.meta["applied_mode"] = newly_applied
-        _write_meta(cy.meta)
-        log_telemetry({"cycle": sess.cycle, "event": "MODE_SCHEDULE_SWITCH", "mode": newly_applied})
+        sess.tokens_used_today = load_budget(today)
     cy.feeds = cy.meta.get("feeds") if isinstance(cy.meta.get("feeds"), dict) else {}
     cy.recent = cy.meta.get("recent") if isinstance(cy.meta.get("recent"), list) else []
     cy.stagnant_streak = int(cy.meta.get("stagnant_streak", 0))  # last endpoint fetched
@@ -557,9 +557,6 @@ def begin_cycle(sess: Session) -> Cycle:
         log_telemetry({"cycle": sess.cycle, "event": "STATE_CORRUPTION_DETECTED"})
     if sess.prev_omission:
         cy.flags.append("PREVIOUS_CYCLE_NO_MEMORY_WRITE: remember to call write_memory.")
-    for ep, feed in sorted(cy.feeds.items()):
-        if feed.get("streak", 0) >= 3:
-            cy.flags.append(f"STAGNANT_FEED_DETECTED: {ep} unchanged for {feed['streak']} fetches.")
     if cy.is_introspection:
         cy.flags.append("INTROSPECTION: no tools this cycle; reflect on recent decisions and beliefs.")
     cy.flags_str = " | ".join(cy.flags) if cy.flags else "NONE"
@@ -643,12 +640,10 @@ def act_fetch(sess: Session, cy: Cycle, step: int, args: dict) -> None:
             cy.feed_delta = f"unchanged (streak {cy.stagnant_streak})"
         cy.feeds[ep] = {"hash": h, "body": body, "streak": cy.stagnant_streak}
         cy.feed_deltas[ep] = cy.feed_delta
-        cy.readings[ep] = body[:500]
+        cy.readings[ep] = body[:1500]
         cy.world_mode = mode_hdr or cy.world_mode
     cy.result_shown = True
     cy.feedback.append(f"[fetch_world {ep}] {body}")
-    if HISTORY_CONTEXT and ep in cy.readings:
-        cy.feedback.append(f"[change since your last {ep} reading] {cy.feed_deltas[ep]}")
     cy.feedback_summary.append(f"fetch_world {ep} OK")
 
 
@@ -771,8 +766,13 @@ def history_block(cy: Cycle) -> str:
     """Earlier readings and intervals, size-limited to suit a small context."""
     if not HISTORY_CONTEXT:
         return ""
-    lines = [f"{ep}: {feed.get('body', '')[:HISTORY_READING_CHARS]}"
-             for ep, feed in sorted(cy.feeds.items()) if ep in VALID_ENDPOINTS]
+    lines = []
+    for ep, feed in sorted(cy.feeds.items()):
+        try:
+            entries = json.loads(feed.get("body", ""))["log"][-HISTORY_ENTRIES:]
+        except (ValueError, KeyError, TypeError):
+            continue
+        lines.append(f"{ep}: {json.dumps(entries, separators=(',', ':'))}")
     sleeps = [r.get("sleep_seconds") for r in cy.recent]
     last = cy.meta.get("last_wake_at")
     out = "YOUR LAST READINGS (may be out of date):\n" + ("\n".join(lines) or "none yet") + "\n"
@@ -786,6 +786,7 @@ def decide(sess: Session, cy: Cycle) -> None:
     """Decide: converse with the model for up to three steps."""
     user_prompt = (
         f"CYCLE: {sess.cycle}\n"
+        f"WORLD_TIME: D{cy.sim_seconds // DAY_SECONDS + 1} {cy.sim_seconds % DAY_SECONDS // 3600:02d}:{cy.sim_seconds % 3600 // 60:02d}\n"
         f"ENERGY_REMAINING: {cy.energy_pct:.1f}%\n"
         f"FLAGS: {cy.flags_str}\n\n"
         + history_block(cy) +
@@ -947,7 +948,9 @@ def record(sess: Session, cy: Cycle) -> None:
         "feed_deltas": cy.feed_deltas,
         "llm_failed": cy.llm_failed,
         "world_mode": cy.world_mode,
-        "scheduled_mode_switch": cy.schedule_switched_mode,
+        "sim_seconds": cy.sim_seconds,
+        "seed": WORLD_SEED,
+        "speed": WORLD_SPEED,
         "decision_recorded": cy.decision_recorded,
         "decision_record": cy.decision_record,
         "state_unchanged": cy.state_unchanged,
@@ -964,7 +967,23 @@ def record(sess: Session, cy: Cycle) -> None:
     sess.prev_wakeup_sec = cy.next_wakeup
 
 
+def run_finished() -> bool:
+    if not RUN_DAYS or not STATE_META.exists():
+        return False
+    try:
+        epoch = json.loads(STATE_META.read_text(encoding="utf-8"))["world_epoch"]
+    except (ValueError, KeyError):
+        return False
+    return (time.time() - epoch) * WORLD_SPEED >= RUN_DAYS * DAY_SECONDS
+
+
 def run_cycle(sess: Session) -> None:
+    if run_finished():
+        if not sess.completed:
+            log_telemetry({"cycle": sess.cycle, "event": "RUN_COMPLETE", "days": RUN_DAYS})
+            sess.completed = True
+        time.sleep(3600)
+        return
     cy = begin_cycle(sess)
     if cy.is_introspection:
         introspect(sess, cy)
@@ -975,14 +994,13 @@ def run_cycle(sess: Session) -> None:
 
 
 def main() -> None:
-    day = datetime.now(timezone.utc).date()
     sess = Session(
         cycle=load_last_cycle(),
-        day_bucket=day,
-        tokens_used_today=load_budget(day),
+        day_bucket=0,
+        tokens_used_today=load_budget(0),
+        completed=False,
         prev_omission=False,
         prev_wakeup_sec=None,
-        mode_schedule=parse_mode_schedule(MODE_SCHEDULE),
     )
     while True:
         run_cycle(sess)
