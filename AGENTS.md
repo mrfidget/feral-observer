@@ -66,3 +66,5 @@ Models go in `./models/`. `MODEL_NAME` must match a key in `llama-swap.yaml`. Bi
 ## Backlog for later chunks
 - Remove the unused `MODE_SCHEDULE` code: the environment read, `parse_mode_schedule` and their tests.
 - Take the sleep limits in the system prompt and the decision retry message from `MIN_WAKE_SEC` and `MAX_WAKE_SEC`, not the fixed 60 and 3600. Do this before widening the limits. It changes the prompt only if the values differ.
+- Update `interpret.py` for the simulator: drop the world-mode timeline and stagnation logic, report world time, and show each hidden event beside what the model wrote. Check whether `summarize.py` is still needed.
+- After runs are stable across models: a local comparison dashboard. A script builds a static HTML page from archived telemetry, served on `127.0.0.1` only, separate from the `habitat` network. Show events caught by type, detection delay, false alarms, tokens per catch, and a world-time line of events against wakes. Keep seeds, settings and number of runs visible.
