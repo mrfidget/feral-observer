@@ -62,3 +62,7 @@ Models go in `./models/`. `MODEL_NAME` must match a key in `llama-swap.yaml`. Bi
 2. Calibrate the simulator with real runs on seeds 1–3: token use, truncation, difficulty.
 3. Give energy and sleep real consequences (propose the rules first).
 4. Ablations, repeated runs and native tool calling.
+
+## Backlog for later chunks
+- Remove the unused `MODE_SCHEDULE` code: the environment read, `parse_mode_schedule` and their tests.
+- Take the sleep limits in the system prompt and the decision retry message from `MIN_WAKE_SEC` and `MAX_WAKE_SEC`, not the fixed 60 and 3600. Do this before widening the limits. It changes the prompt only if the values differ.
