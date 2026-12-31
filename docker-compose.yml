@@ -52,6 +52,8 @@ services:
       - REQUIRE_WORLD_FETCH=true
       - INTROSPECTION_EVERY=5
       - HISTORY_CONTEXT=1
+      - AUTO_FETCH=1
+      - LLM_TIMEOUT_SEC=600
       - WORLD_SEED=${WORLD_SEED:-1}
       - WORLD_SPEED=${WORLD_SPEED:-6}
       - RUN_DAYS=3

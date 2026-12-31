@@ -26,13 +26,14 @@ class Stop(Exception):
     pass
 
 
-def run_cycle(monkeypatch, tmp_path, replies, posts=None, llm_override=None):
+def run_cycle(monkeypatch, tmp_path, replies, posts=None, llm_override=None, auto_fetch=False):
     """Run one cycle with scripted model replies."""
     for name, rel in [("STATE_DIR", ""), ("STATE_FILE", "STATE.md"), ("STATE_META", "meta.json"),
                       ("STATE_LOG", "STATE.log"), ("HISTORY_DIR", "history"),
                       ("TELEMETRY_LOG", "t.jsonl"), ("NARRATIVE_LOG", "n.jsonl"),
                       ("DECISIONS_LOG", "d.jsonl"), ("SANDBOX_DIR", "sandbox")]:
         monkeypatch.setattr(steward, name, tmp_path / rel)
+    monkeypatch.setattr(steward, "AUTO_FETCH", auto_fetch)
     prompts, fetches = [], []
 
     def llm(messages):

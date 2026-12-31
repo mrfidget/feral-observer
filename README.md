@@ -52,6 +52,8 @@ Values are the ones set in `docker-compose.yml`.
 | `RUN_DAYS` | 3 | Run length in world days; 0 runs forever |
 | `MODEL_NAME` | `qwen3-4b-instruct-2507` | Must match a name in `config/llama-swap.yaml` |
 | `LLM_TEMPERATURE` | 0.15 | Higher gives more varied replies |
+| `AUTO_FETCH` | 1 | The Steward reads all four feeds each wake; 0 lets the model choose |
+| `LLM_TIMEOUT_SEC` | 600 | How long to wait for one model reply |
 | `HISTORY_CONTEXT` | 1 | Model sees earlier readings and sleeps; 0 hides them |
 | `INTROSPECTION_EVERY` | 5 | Every Nth cycle is reflection only, with no readings |
 | `DAILY_TOKEN_BUDGET` | 100000 | Energy per world day; running out does nothing yet |
@@ -105,6 +107,7 @@ These appear as `"event"` in `telemetry.jsonl`.
 | `next_wakeup_sec` | Real seconds it will sleep |
 | `sim_seconds` | World time, counted from the start of the run |
 | `tokens` / `energy_pct` | Tokens used and budget left |
+| `llm_seconds` | Time spent waiting for the model |
 | `llm_failed` | A model call failed during the cycle |
 
 ## Where things are

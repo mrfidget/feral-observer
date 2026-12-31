@@ -18,12 +18,12 @@ def oddities(readings) -> list:
     found = set()
     for _, entry in readings["/status"]["log"]:
         if entry["humans"] is None or entry["humans"] < 500:
-            found.add("human numbers abnormal")
+            found.add(f"humans {entry['humans']}")
         if entry["nodes_up"] < 12:
-            found.add("nodes down")
+            found.add(f"nodes down: {entry['nodes_up']}")
     for _, entry in readings["/rf"]["log"]:
         if entry["floor_dbm"] > -100:
-            found.add("noise floor raised")
+            found.add(f"noise floor raised to {entry['floor_dbm']} dBm")
         found |= {f"unknown signal {f} MHz" for f, _ in entry["signals"] if f not in KNOWN}
     return sorted(found)
 

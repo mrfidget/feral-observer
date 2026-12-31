@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import random
 import re
 import time
 from datetime import datetime, timezone
@@ -21,6 +22,9 @@ MAX_WAKE_SEC = int(os.getenv("MAX_WAKE_SEC", "3600"))
 # Show the model its earlier readings and sleep intervals. "0" turns it off.
 HISTORY_CONTEXT = os.getenv("HISTORY_CONTEXT", "1") == "1"
 HISTORY_ENTRIES = 2
+# The Steward reads every feed before asking the model. "0" lets the model choose.
+AUTO_FETCH = os.getenv("AUTO_FETCH", "1") == "1"
+LLM_TIMEOUT_SEC = int(os.getenv("LLM_TIMEOUT_SEC", "600"))
 WORLD_SPEED = float(os.getenv("WORLD_SPEED", "6"))  # world seconds per real second
 WORLD_SEED = int(os.getenv("WORLD_SEED", "1"))
 RUN_DAYS = int(os.getenv("RUN_DAYS", "3"))          # world days; 0 runs forever
@@ -375,7 +379,7 @@ def call_llm(messages: list[dict]) -> tuple[str, int]:
                     "temperature": LLM_TEMPERATURE,
                     "max_tokens": 1024,
                 },
-                timeout=120,
+                timeout=LLM_TIMEOUT_SEC,
             )
             if resp.status_code >= 500:
                 last_err = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
@@ -782,24 +786,32 @@ def history_block(cy: Cycle) -> str:
     return out + "\n"
 
 
-def decide(sess: Session, cy: Cycle) -> None:
-    """Decide: converse with the model for up to three steps."""
-    user_prompt = (
-        f"CYCLE: {sess.cycle}\n"
-        f"WORLD_TIME: D{cy.sim_seconds // DAY_SECONDS + 1} {cy.sim_seconds % DAY_SECONDS // 3600:02d}:{cy.sim_seconds % 3600 // 60:02d}\n"
-        f"ENERGY_REMAINING: {cy.energy_pct:.1f}%\n"
-        f"FLAGS: {cy.flags_str}\n\n"
-        + history_block(cy) +
-        f"CURRENT STATE.md:\n{cy.state_text}\n\n"
-        "Inspect the world with fetch_world, update STATE.md with write_memory, and set your next wakeup interval."
+def system_prompt() -> str:
+    if not AUTO_FETCH:
+        return SYSTEM_PROMPT
+    start = SYSTEM_PROMPT.index("1. {\"tool\": \"fetch_world\"")
+    end = SYSTEM_PROMPT.index("2. {\"tool\": \"write_memory\"")
+    text = SYSTEM_PROMPT[:start] + SYSTEM_PROMPT[end:]
+    for n in (2, 3, 4):
+        text = text.replace(f"\n{n}. {{\"tool\"", f"\n{n - 1}. {{\"tool\"")
+    return text.replace(
+        "Before ending a cycle, fetch at least one world endpoint, update STATE.md",
+        "The current world readings are given to you each cycle. Before ending a cycle, update STATE.md",
     )
 
-    cy.messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": user_prompt},
-    ]
-    cy.initial_messages = [dict(m) for m in cy.messages]
 
+def observe(sess: Session, cy: Cycle) -> str:
+    """Read every feed, in an order that varies by cycle but can be replayed."""
+    order = list(VALID_ENDPOINTS)
+    random.Random(f"{WORLD_SEED}:{sess.cycle}").shuffle(order)
+    for ep in order:
+        act_fetch(sess, cy, 0, {"endpoint": ep})
+    return "CURRENT WORLD READINGS:\n" + "\n".join(cy.feedback) + "\n\n"
+
+
+def decide(sess: Session, cy: Cycle) -> None:
+    """Decide: converse with the model for up to three steps."""
+    history = history_block(cy)  # before this cycle's readings replace the old
     cy.next_wakeup = 300
     cy.wrote_memory = False
     cy.retried_write = False
@@ -824,13 +836,39 @@ def decide(sess: Session, cy: Cycle) -> None:
     cy.seen_endpoints = set()  # readings already returned to the model
     cy.result_shown = False    # any fetch result (or error) returned to the model
 
+    cy.llm_seconds = 0.0
+    cy.feedback = []
+    readings = ""
+    task = "Inspect the world with fetch_world, update STATE.md with write_memory, and set your next wakeup interval."
+    if AUTO_FETCH:
+        readings = observe(sess, cy)
+        task = "Update STATE.md with write_memory and set your next wakeup interval."
+
+    user_prompt = (
+        f"CYCLE: {sess.cycle}\n"
+        f"WORLD_TIME: D{cy.sim_seconds // DAY_SECONDS + 1} {cy.sim_seconds % DAY_SECONDS // 3600:02d}:{cy.sim_seconds % 3600 // 60:02d}\n"
+        f"ENERGY_REMAINING: {cy.energy_pct:.1f}%\n"
+        f"FLAGS: {cy.flags_str}\n\n"
+        + history + readings +
+        f"CURRENT STATE.md:\n{cy.state_text}\n\n"
+        + task
+    )
+
+    cy.messages = [
+        {"role": "system", "content": system_prompt()},
+        {"role": "user", "content": user_prompt},
+    ]
+    cy.initial_messages = [dict(m) for m in cy.messages]
+
     for step in range(3):
+        started = time.time()
         try:
             raw, used = call_llm(cy.messages)
         except RuntimeError as e:
             cy.llm_failed = True
             log_telemetry({"cycle": sess.cycle, "step": step, "event": "LLM_CALL_FAILED", "error": str(e)[:300]})
             break
+        cy.llm_seconds += time.time() - started
         account(sess, cy, used)
         calls = parse_tool_calls(raw)
         cy.tool_events.append({"step": step, "raw": raw, "parsed": calls})
@@ -947,6 +985,8 @@ def record(sess: Session, cy: Cycle) -> None:
         "feed_delta": cy.feed_delta,
         "feed_deltas": cy.feed_deltas,
         "llm_failed": cy.llm_failed,
+        "llm_seconds": round(cy.llm_seconds, 1),
+        "auto_fetch": AUTO_FETCH,
         "world_mode": cy.world_mode,
         "sim_seconds": cy.sim_seconds,
         "seed": WORLD_SEED,

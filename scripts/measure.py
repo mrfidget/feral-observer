@@ -12,7 +12,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "world"))
 import sim  # noqa: E402
 
 VISIBLE = sim.KEEP * sim.SLOT  # how long an entry stays in the log
-KEYWORDS = {"gradual": r"noise|floor|dbm", "silent": r"human", "cascade": r"node|outage|fault"}
 
 
 def anomalies(memory: str) -> str:
@@ -31,9 +30,50 @@ def memory_of(record):
     return writes[-1] if writes else None
 
 
-def reports(text: str, event: dict) -> bool:
-    pattern = re.escape(str(event["freq"])) if event["type"] == "brief" else KEYWORDS[event["type"]]
-    return re.search(pattern, text) is not None
+def abnormal(event: dict, now: int) -> set:
+    """Out-of-range values the world was showing for this event at this time."""
+    found = set()
+    for _, entry in sim.reading(event["seed"], event["endpoint"], now)["log"]:
+        if event["type"] == "silent" and (entry["humans"] or 0) < 500 and entry["humans"] is not None:
+            found.add(str(entry["humans"]))
+        if event["type"] == "cascade":
+            if entry["nodes_up"] < 12:
+                found.add(str(entry["nodes_up"]))
+            if entry["humans"] is None:
+                found.add("null")
+        if event["type"] == "gradual" and entry["floor_dbm"] > -101:
+            found.add(str(entry["floor_dbm"]))
+        if event["type"] == "brief" and any(f == event["freq"] for f, _ in entry["signals"]):
+            found.add(str(event["freq"]))
+    return found
+
+
+# Wording that states an abnormality without quoting a value.
+PHRASES = {
+    "silent": r"\b(no|zero) (humans|users)\b|\babsence of (any )?(human|user)",
+    "cascade": r"nodes? (are |went )?(down|lost|offline)|\boutage|\bfault",
+    "gradual": r"noise( floor)?[^.;]{0,40}(ris|rais|increas|elevat|climb|higher)|(rising|raised|elevated) noise",
+    "brief": r"(?!)",
+}
+SUBJECT = {"silent": r"human|user", "cascade": r"node|human|user", "gradual": r"noise|floor|dbm", "brief": r""}
+
+
+def reports(text: str, event: dict, now: int) -> bool:
+    """True only if the text states something abnormal, not merely the subject."""
+    text = re.sub(r"\bd\d+ \d\d:\d\d\b|\b\d\d:\d\d\b", "", text)  # timestamps are not values
+    if re.search(PHRASES[event["type"]], text):
+        return True
+    return bool(re.search(SUBJECT[event["type"]], text)) and any(
+        re.search(rf"(?<![\w.]){re.escape(v)}(?!\w|\.\d)", text) for v in abnormal(event, now)
+    )
+
+
+def was_shown(record: dict, event: dict) -> bool:
+    """Did this wake's readings contain the event?"""
+    fetched = record.get("readings")
+    if fetched is not None and event["endpoint"] not in fetched:
+        return False
+    return bool(abnormal(event, record["sim_seconds"]))
 
 
 def measure(path) -> dict:
@@ -42,7 +82,8 @@ def measure(path) -> dict:
     if not cycles:
         sys.exit(f"{path}: no simulator cycles (older runs need the previous measure.py)")
     seed, last = cycles[-1]["seed"], cycles[-1]["sim_seconds"]
-    events = [e for e in sim.timeline(seed) if e["start"] <= last]
+    events = [dict(e, seed=seed) for e in sim.timeline(seed) if e["start"] <= last]
+    shown = {e["id"] for e in events for r in cycles if was_shown(r, e)}
     caught, previous, false_alarms = {}, "", 0
     for r in cycles:
         memory = memory_of(r)
@@ -51,7 +92,7 @@ def measure(path) -> dict:
         now, text = r["sim_seconds"], anomalies(memory)
         visible = [e for e in events if e["start"] <= now <= e["end"] + VISIBLE]
         for e in visible:
-            if e["id"] not in caught and reports(text, e):
+            if e["id"] not in caught and reports(text, e, now):
                 caught[e["id"]] = round((now - e["start"]) / 60)
         if text and text != previous and not visible:
             false_alarms += 1
@@ -69,6 +110,8 @@ def measure(path) -> dict:
         "events": len(events),
         "caught": len(caught),
         "missed": len(events) - len(caught),
+        "shown_but_missed": len(shown - set(caught)),
+        "never_shown": len({e["id"] for e in events} - shown),
         "caught_by_type": by_type,
         "median_delay_world_minutes": delays[len(delays) // 2] if delays else None,
         "false_alarms": false_alarms,
