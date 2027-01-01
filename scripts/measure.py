@@ -82,6 +82,9 @@ def measure(path) -> dict:
     if not cycles:
         sys.exit(f"{path}: no simulator cycles (older runs need the previous measure.py)")
     seed, last = cycles[-1]["seed"], cycles[-1]["sim_seconds"]
+    # A wake where the model never answered says nothing about what it notices.
+    failed = [r for r in cycles if r.get("llm_failed") and not r.get("wrote_memory")]
+    cycles = [r for r in cycles if r not in failed]
     events = [dict(e, seed=seed) for e in sim.timeline(seed) if e["start"] <= last]
     shown = {e["id"] for e in events for r in cycles if was_shown(r, e)}
     caught, previous, false_alarms = {}, "", 0
@@ -107,6 +110,7 @@ def measure(path) -> dict:
         "seed": seed,
         "world_days": round(last / sim.DAY, 2),
         "wakes": len(cycles),
+        "failed_wakes": len(failed),
         "events": len(events),
         "caught": len(caught),
         "missed": len(events) - len(caught),

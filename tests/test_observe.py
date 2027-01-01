@@ -34,3 +34,24 @@ def test_mentioning_a_subject_is_not_catching_an_event():
             assert not measure.reports(calm, event, event["end"])
     silent = dict(next(e for e in sim.timeline(1) if e["type"] == "silent"), seed=1)
     assert measure.reports("humans dropped to 0 at d2 03:30", silent, silent["start"] + 7200)
+
+
+def test_timeout_reloads_the_model(monkeypatch):
+    seen = []
+
+    def post(*args, **kwargs):
+        raise steward.requests.Timeout("stuck")
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(steward.requests, "post", post)
+    monkeypatch.setattr(steward.requests, "get", lambda url, **k: seen.append(url) or Response())
+    monkeypatch.setattr(steward.time, "sleep", lambda s: None)
+    monkeypatch.setattr(steward, "log_telemetry", lambda r: None)
+    try:
+        steward.call_llm([])
+    except RuntimeError:
+        pass
+    assert seen and all(u.endswith(":8080/unload") for u in seen)

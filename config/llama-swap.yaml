@@ -5,7 +5,7 @@ models:
       /app/llama-server
       --model /models/gemma-3-4b-it-abliterated-Q4_K_M.gguf
       --port 8081
-      --ctx-size 8192
+      --ctx-size 6144 --cache-ram 0
       --threads 4
       --jinja
     proxy: "http://127.0.0.1:8081"
@@ -15,7 +15,7 @@ models:
       /app/llama-server
       --model /models/Qwen3-4B-Instruct-2507.Q4_K_M.gguf
       --port 8082
-      --ctx-size 8192
+      --ctx-size 6144 --cache-ram 0
       --threads 4
       --jinja
     proxy: "http://127.0.0.1:8082"
@@ -25,7 +25,7 @@ models:
       /app/llama-server
       --model /models/Phi-4-mini-instruct-Q4_K_M.gguf
       --port 8083
-      --ctx-size 8192
+      --ctx-size 6144 --cache-ram 0
       --threads 4
       --jinja
     proxy: "http://127.0.0.1:8083"
@@ -35,7 +35,7 @@ models:
       /app/llama-server
       --model /models/Agents-A1-4B-heretic-GGUF.guff
       --port 8084
-      --ctx-size 8192
+      --ctx-size 6144 --cache-ram 0
       --threads 4
       --jinja
     proxy: "http://127.0.0.1:8084"
@@ -45,7 +45,7 @@ models:
       /app/llama-server
       --model /models/xLAM-2-3b-fc-r-gguf.guff
       --port 8085
-      --ctx-size 8192
+      --ctx-size 6144 --cache-ram 0
       --threads 4
       --jinja
     proxy: "http://127.0.0.1:8085"
@@ -55,7 +55,7 @@ models:
       /app/llama-server
       --model /models/Nanbeige4.2-3B-GGUF.guff
       --port 8086
-      --ctx-size 8192
+      --ctx-size 6144 --cache-ram 0
       --threads 4
       --jinja
     proxy: "http://127.0.0.1:8086"

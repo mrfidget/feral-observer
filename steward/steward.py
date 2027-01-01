@@ -367,6 +367,15 @@ def load_or_recover_state(current_cycle: int) -> tuple[str, bool, dict]:
     return DEFAULT_SEED, True, meta
 
 
+def reload_model() -> None:
+    """Ask llama-swap to unload a stuck model; the next request loads it afresh."""
+    try:
+        requests.get(LLM_BASE_URL.removesuffix("/v1") + "/unload", timeout=60).raise_for_status()
+        log_telemetry({"event": "LLM_RELOADED"})
+    except Exception as e:
+        log_telemetry({"event": "LLM_RELOAD_FAILED", "error": str(e)[:200]})
+
+
 def call_llm(messages: list[dict]) -> tuple[str, int]:
     last_err = None
     for attempt in range(3):
@@ -398,6 +407,8 @@ def call_llm(messages: list[dict]) -> tuple[str, int]:
                 tokens = len(text) // 4
             return text, tokens
         except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as exc:
+            if isinstance(exc, requests.Timeout):
+                reload_model()
             last_err = exc
             if attempt == 2:
                 break
