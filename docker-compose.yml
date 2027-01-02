@@ -39,7 +39,7 @@ services:
     environment:
       - LLM_BASE_URL=http://ik-llama:8080/v1
       - LLM_TEMPERATURE=0.15
-      - MODEL_NAME=qwen3-4b-instruct-2507
+      - MODEL_NAME=gemma-3-4b-abliterated
       - WORLD_URL=http://world:9000
       - STATE_DIR=/workspace/state
       - SANDBOX_DIR=/workspace/sandbox
