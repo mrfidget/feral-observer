@@ -71,3 +71,10 @@ Models go in `./models/`. `MODEL_NAME` must match a key in `llama-swap.yaml`. Bi
 - Since the first simulator run: `AUTO_FETCH=1` reads all feeds in an order seeded by world seed and cycle; the model timeout is `LLM_TIMEOUT_SEC` (600); context is 8192; `measure.py` needs abnormal values or wording, and separates events shown but missed from events never shown.
 - Watch `llm_seconds` and memory growth. At 6x, each minute of thinking is 6 world minutes.
 - The model server hung twice when its container neared the 6 GB limit (suspected host prompt cache). Models now run with `--cache-ram 0` and context 6144; the Steward unloads the model after a timeout; `measure.py` ignores wakes with no model reply.
+
+## Next code run (after the Gemma run)
+- First: flat reply format (`current_state`, `anomalies`, `rationale`, `sleep_seconds`), Steward builds `STATE.md`, forgiving parsing, switchable with `REPLY_FORMAT`. Schema-constrained output only if the server supports it.
+- Simplify: remove unused mode-schedule, stagnation and decision-record code paths where the flat format makes them dead.
+- Then chunk 5, off by default behind its own setting: energy consequences and the `/token` test. Agree the rules before building.
+- Test the two changes in separate runs.
+- Include the corrected `measure.py` if it isn't committed yet.
